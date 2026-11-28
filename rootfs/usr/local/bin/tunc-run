@@ -1,0 +1,6 @@
+#!/bin/bash
+# tunc supervisord 服务入口 — 读 token 后 exec cloudflared (前台运行)
+# 无 Token 时安静退出(exit 0): supervisor 定义 exitcodes=0 + autorestart=unexpected
+# → 状态停在 EXITED 而不是反复重启; acc token 设置后 supervisorctl start tunc 即可。
+[ -s /etc/tunc/token ] || { echo "tunc: 未配置 Token (/etc/tunc/token) — acc token <TOKEN> 设置"; exit 0; }
+exec env TUNNEL_TOKEN="$(cat /etc/tunc/token)" /usr/local/lib/tunc/tunc tunnel --no-autoupdate run

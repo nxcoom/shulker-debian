@@ -1,39 +1,33 @@
 #!/usr/bin/env bash
 # ============================================================================
-#  acc — shulker DevSpace Debian 容器管理器
-#  运行环境: Debian (root, bash) · 无 init (平台启动命令进入)
+#  acc — shulker DevSpace Debian 容器管理台 (v2, supervisord 版)
+#  运行环境: Debian (root, bash) · init = supervisord (PID1)
 #
-#  架构:
-#    镜像 CMD (acc daemon) = 常驻守护主进程
-#      ├─ 引导(幂等): 首次开机按环境变量播种配置
-#      │    · TUNNEL_TOKEN  → tunc (cloudflared tunnel) 安装+Token
-#      │    · SSH_PORT / SSH_PUBLIC_KEY → sshx 配置 sshd (端口/公钥/仅密钥登录)
-#      │    · RPXY_PORT / RPXY_ENABLED → rpxy-l4 L4 分流(平台唯一公网端口)
-#      ├─ 守护 sshd / tunc / rpxy-l4 (崩溃退避拉起)
-#      └─ 守护用户注册的程序 (acc add NAME CMD...)
-#    交互终端: 登录后直接敲 acc 进入控制台菜单
+#  职责划分:
+#    supervisord  —— 容器 init: 守护 sshd / tunc / rpxy-l4 / 用户注册程序
+#                    (崩溃退避拉起、日志、优雅停止全是它的事)
+#    acc          —— 交互管理菜单 + CLI: 一切操作经 supervisorctl / 配置文件
 #
-#  平台只有一个公网端口(容器 8000 → 宿主 8057): rpxy-l4 监听它做协议分流,
-#  sshd 退到 127.0.0.1:$SSH_PORT; 关闭分流时 sshd 直接接管公网端口。
+#  服务 (supervisord program):
+#    sshd     SSH 服务 (127.0.0.1:$SSH_PORT 回环, 由 rpxy-l4 分流暴露)
+#    tunc     Cloudflare Tunnel (token 来自 /etc/tunc/token)
+#    rpxy-l4  L4 协议分流, 平台唯一公网端口 (容器 8000 → 宿主 8057)
+#    <name>   用户注册程序 (acc add)
 #
-#  状态目录 /etc/acc (持久) · 运行时 /run/acc · 日志 /var/log/acc
-#  集成脚本: sshx(SSH 配置) / tunc(隧道管理) — acc update 可刷新
+#  集成脚本: sshx(SSH 配置, 经 /etc/init.d/sshd 垫片兼容 supervisord)
+#            tunc(隧道管理, 管理器已注入 supervisord 兼容层)
 # ============================================================================
-ACC_VER="1.0.0"
+ACC_VER="2.0.0"
 
 ACC_BASE="${ACC_BASE:-/etc/acc}"
-RUN_DIR="${ACC_RUN_DIR:-/run/acc}"
 LOG_DIR="${ACC_LOG_DIR:-/var/log/acc}"
-CONF="$ACC_BASE/config"                 # shell 可 source
-PROGRAMS="$ACC_BASE/programs.conf"      # 每行: name|autostart|command
-ROUTES="$ACC_BASE/routes.conf"          # rpxy 路由表
-RPXY_CONF="$ACC_BASE/rpxy.toml"
-SEED_ENV="$ACC_BASE/.seeded.env"        # 上次播种的环境变量快照
-SCAN_INTERVAL="${ACC_SCAN_INTERVAL:-5}"
-
-SSHD_BIN="${SSHD_BIN:-/usr/sbin/sshd}"
+CONF="$ACC_BASE/config"
+SEED_ENV="$ACC_BASE/.seeded.env"
+SUP_CONF_DIR="/etc/supervisor/conf.d"
+SUP_CORE_CONF="$SUP_CONF_DIR/acc.conf"          # sshd/tunc/rpxy-l4 定义
+SUP_USER_CONF="$SUP_CONF_DIR/zz-acc-user.conf"  # 用户程序定义
 SSHD_CONFIG="/etc/ssh/sshd_config"
-SSHD_MATCH='sshd.*\[listener\]'   # sshd master 改写 argv 后的标题特征(-D 与后台化两种形态都覆盖)
+
 SSHX="${SSHX:-/usr/local/bin/sshx}"
 SSHX_URL="${SSHX_URL:-https://sb.vir.kdns.fr/sh/ssh.sh}"
 TUNC_BIN="${TUNC_BIN:-/usr/local/lib/tunc/tunc}"
@@ -41,21 +35,11 @@ TUNC_TOKEN_FILE="/etc/tunc/token"
 TUNC_MGR="${TUNC_MGR:-/usr/local/bin/tunc}"
 TUNC_URL="${TUNC_URL:-https://tun.uvn.kdns.fr/tunc.sh}"
 RPXY_BIN="${RPXY_BIN:-/usr/local/bin/rpxy-l4}"
+RPXY_CONF="$ACC_BASE/rpxy.toml"
+ROUTES="$ACC_BASE/routes.conf"
 RPXY_GH="https://github.com/junkurihara/rust-rpxy-l4/releases/download"
 RPXY_R2="https://aclclouds.vuvu.kdns.fr/acc/rpxy"
 RPXY_DEFAULT_VER="0.2.5"
-
-SELF="$(readlink -f "$0" 2>/dev/null || echo /usr/local/bin/acc)"
-PROG_RPXY="rpxy-l4"
-PROG_TUN="tunc"
-
-# rpxy-l4 协议常量
-RPXY_PROTOCOLS="ssh tls http socks5 quic wireguard"
-RPXY_SINGLETON="ssh http wireguard"
-RPXY_LB="none source_ip source_socket random"
-
-RED=$'\033[31m'; GRN=$'\033[32m'; YLW=$'\033[33m'; BLU=$'\033[34m'; NC=$'\033[0m'
-trap ':' INT     # Ctrl+C 只打断 tail/read，不退出脚本
 
 # 平台环境变量快照 — 必须在任何 load_conf 之前抓取:
 # bash 对"从环境导入的同名变量"赋值时会连真实环境一起覆盖,
@@ -67,16 +51,47 @@ ENV_RPXY_PORT="${RPXY_PORT:-}"
 ENV_RPXY_ENABLED="${RPXY_ENABLED:-}"
 ENV_ACC_PUBLIC_HOST="${ACC_PUBLIC_HOST:-}"
 ENV_ACC_PUBLIC_PORT="${ACC_PUBLIC_PORT:-}"
+
+# rpxy-l4 协议常量
+RPXY_PROTOCOLS="ssh tls http socks5 quic wireguard"
+RPXY_SINGLETON="ssh http wireguard"
+RPXY_LB="none source_ip source_socket random"
+KEYS="/root/.ssh/authorized_keys"
+
+RED=$'\033[31m'; GRN=$'\033[32m'; YLW=$'\033[33m'; BLU=$'\033[34m'; DIM=$'\033[2m'; NC=$'\033[0m'
+export LC_ALL=C.UTF-8   # 保证中文按字符(而非字节)处理 — pad 菜单对齐依赖它
+trap ':' INT     # Ctrl+C 只打断 tail/read，不退出脚本
 log()  { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
-dlog() { log "$*"; log "$*" >> "$LOG_DIR/daemon.log" 2>/dev/null; }
 ok()   { printf '%s%s%s\n' "$GRN" "$*" "$NC"; }
 warn() { printf '%s%s%s\n' "$YLW" "$*" "$NC"; }
 err()  { printf '%s%s%s\n' "$RED" "$*" "$NC" >&2; }
 have() { command -v "$1" >/dev/null 2>&1; }
 ts()   { date +%s; }
+port_val() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+pause_menu() { printf '\n  [回车返回菜单] '; read -r _; }
+follow_file() { ( trap '' INT; tail -n "${2:-30}" -f "$1" 2>/dev/null ); }
+
+# pad <文本> <显示宽度> — 中文按 2 列补空格, 保证双栏菜单对齐
+pad() {
+    local s="$1" w="$2" d=0 i c
+    for (( i=0; i<${#s}; i++ )); do
+        c=${s:i:1}
+        [ "$(printf '%s' "$c" | wc -c)" -gt 1 ] && d=$((d+2)) || d=$((d+1))
+    done
+    printf '%s' "$s"
+    for (( i=d; i<w; i++ )); do printf ' '; done
+}
+
+mi2() { # mi2 <列宽> <号1> <文本1> <号2> <文本2> — 对齐的双栏菜单项 (号宽 2)
+    printf '   %2s) %s  %s) %s\n' "$2" "$(pad "$3" "$1")" "$4" "$5"
+}
 
 # ---------------------------------------------------------------- 配置文件 --
-init_dirs() { mkdir -p "$RUN_DIR" "$LOG_DIR" "$ACC_BASE"; chmod 700 "$ACC_BASE" 2>/dev/null; }
+init_dirs() {
+    mkdir -p "$ACC_BASE" "$LOG_DIR" "$SUP_CONF_DIR" /run/sshd \
+             /var/log/supervisor 2>/dev/null
+    chmod 700 "$ACC_BASE" 2>/dev/null
+}
 
 load_conf() { [ -f "$CONF" ] && . "$CONF" 2>/dev/null; return 0; }
 
@@ -96,8 +111,6 @@ conf_get() { # conf_get <key> [default]
     printf '%s' "${2:-}"
 }
 
-port_val() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
-
 default_conf() { # 未播种时的兜底默认值 (用环境快照, 不受配置遮蔽影响)
     [ -f "$CONF" ] || {
         cat > "$CONF" <<EOF
@@ -109,7 +122,7 @@ ACC_PUBLIC_PORT=${ENV_ACC_PUBLIC_PORT:-}
 EOF
         chmod 600 "$CONF"
     }
-    [ -f "$PROGRAMS" ] || : > "$PROGRAMS"
+    return 0
 }
 
 # ---------------------------------------------------------------- 环境播种 --
@@ -139,7 +152,7 @@ seed_env() { # 把平台环境变量落到本机配置 (幂等; 变化时重播)
     local cur="{TUNNEL_TOKEN:$e_token}{SSH_PORT:$e_port}{SSH_PUBLIC_KEY:$e_key}{RPXY_PORT:$e_rport}{RPXY_ENABLED:$e_ren}{ACC_PUBLIC_HOST:$e_host}{ACC_PUBLIC_PORT:$e_pport}"
     default_conf
     seed_env_changed "$cur" || return 0
-    dlog "播种: 环境变量有变化, 应用平台配置"
+    log "播种: 环境变量有变化, 应用平台配置"
 
     # 1) SSH 公钥
     if [ -n "$e_key" ]; then
@@ -149,12 +162,11 @@ seed_env() { # 把平台环境变量落到本机配置 (幂等; 变化时重播)
             || printf '%s\n' "$e_key" >> /root/.ssh/authorized_keys
     fi
 
-    # 2) SSH 端口/监听地址 (先 sed ListenAddress 再 sshx 设端口并后台拉起, 保证绑定正确)
+    # 2) SSH 端口/监听地址 (直接写 sshd_config, 与 sshx 同一文件同一语义)
     port_val "$e_port" && conf_put SSH_PORT "$e_port"
     apply_sshd_bind 2>/dev/null
-    [ -x "$SSHX" ] || dlog "播种: sshx 不存在, 仅记配置"
 
-    # 3) 隧道 Token (tunc 装好前先落盘, 引导时装好即用)
+    # 3) 隧道 Token (tunc 服务入口自己读)
     local tok
     if printf '%s' "$e_token" | grep -q '[[:space:]]'; then tok=${e_token##* }; else tok="$e_token"; fi
     if [ -n "$tok" ]; then
@@ -167,42 +179,45 @@ seed_env() { # 把平台环境变量落到本机配置 (幂等; 变化时重播)
     [ -n "$e_host" ] && conf_put ACC_PUBLIC_HOST "$e_host"
     [ -n "$e_pport" ] && conf_put ACC_PUBLIC_PORT "$e_pport"
 
-    # 5) 端口/开关变化 → rpxy 配置刷新
+    # 5) 路由与配置
     [ -f "$ROUTES" ] || { rpxy_ensure_ssh_route; rpxy_write_toml; }
     load_conf
     return 0
 }
 
-# ------------------------------------------------------------ sshd 监听绑定 --
-sshd_set_listen() { # sshd_set_listen <"127.0.0.1"|"0.0.0.0"> <port>
-    local addr="$1" port="$2"
-    sed -i '/^[[:space:]]*ListenAddress[[:space:]]/d' "$SSHD_CONFIG" 2>/dev/null
-    case "$addr" in
-        0.0.0.0) : ;;   # 不写 ListenAddress = 监听全部
-        *) printf 'ListenAddress %s\n' "$addr" >> "$SSHD_CONFIG" ;;
-    esac
-    if have "$SSHX"; then
-        bash "$SSHX" --port "$port" --permit-root prohibit-password --password-auth no \
-            --pubkey-auth yes --client-alive-interval 30 --client-alive-count-max 3 \
-            >/dev/null 2>&1
+# ------------------------------------------------------------ sshd 配置 --
+sshd_cfg_set() { # sshd_cfg_set <Key> <Value> — 与 sshx set_config 相同语义(替换或追加)
+    local key="$1" val="$2" esc
+    esc=$(printf '%s' "$key" | sed 's/[.[\*^$()+?{|]/\\&/g')
+    [ -f "$SSHD_CONFIG" ] || { mkdir -p /etc/ssh; : > "$SSHD_CONFIG"; }
+    if grep -qE "^[[:space:]#]*${esc}[[:space:]]" "$SSHD_CONFIG"; then
+        sed -i "s/^[[:space:]#]*${esc}[[:space:]].*/$key $val/" "$SSHD_CONFIG"
     else
-        if grep -qE '^[[:space:]#]*Port[[:space:]]' "$SSHD_CONFIG" 2>/dev/null; then
-            sed -i "s/^[[:space:]#]*Port[[:space:]].*/Port $port/" "$SSHD_CONFIG"
-        else
-            printf 'Port %s\n' "$port" >> "$SSHD_CONFIG"
-        fi
+        printf '%s %s\n' "$key" "$val" >> "$SSHD_CONFIG"
     fi
 }
+
+sshd_cfg_del() { sed -i "/^[[:space:]]*$1[[:space:]]/d" "$SSHD_CONFIG" 2>/dev/null; return 0; }
 
 apply_sshd_bind() { # 按 RPXY_ENABLED 决定 sshd 监听(分流→仅回环; 关闭→直接占公网端口)
     load_conf
     local sp rp
     sp=$(conf_get SSH_PORT 2222); rp=$(conf_get RPXY_PORT 8000)
+    sshd_cfg_del ListenAddress
     if [ "$(conf_get RPXY_ENABLED 1)" = 1 ]; then
-        sshd_set_listen 127.0.0.1 "$sp"
+        sshd_cfg_set ListenAddress "127.0.0.1"
+        sshd_cfg_set Port "$sp"
     else
-        sshd_set_listen 0.0.0.0 "$rp"
+        sshd_cfg_set Port "$rp"
     fi
+}
+
+sshd_apply_hardening() { # 基线加固 (幂等; sshx 之后手动改会覆盖这里)
+    sshd_cfg_set PermitRootLogin prohibit-password
+    sshd_cfg_set PasswordAuthentication no
+    sshd_cfg_set PubkeyAuthentication yes
+    sshd_cfg_set ClientAliveInterval 30
+    sshd_cfg_set ClientAliveCountMax 3
 }
 
 ensure_hostkeys() {
@@ -210,255 +225,131 @@ ensure_hostkeys() {
     for f in /etc/ssh/ssh_host_*_key; do [ -f "$f" ] && return 0; done
     mkdir -p /run/sshd && chmod 755 /run/sshd
     ssh-keygen -A -q 2>/dev/null || true
-}
-
-ensure_tunc_installed() { # tunc 安装器在镜像构建时已跑; 运行期缺失则重跑(需 token)
-    [ -x "$TUNC_BIN" ] && [ -x "$TUNC_MGR" ] && return 0
-    local tok; tok=$(seed_token)
-    [ -n "$tok" ] || { warn "tunc 未安装且无 TUNNEL_TOKEN"; return 1; }
-    if [ -f "$ACC_BASE/tunc-install.sh" ]; then
-        bash "$ACC_BASE/tunc-install.sh" --token "$tok" >/dev/null 2>&1 && return 0
-    fi
-    if have curl; then
-        curl -fsSL "$TUNC_URL" -o "$ACC_BASE/tunc-install.sh" 2>/dev/null || return 1
-        bash "$ACC_BASE/tunc-install.sh" --token "$tok" >/dev/null 2>&1
-    fi
-}
-
-ensure_binaries() { # 运行期自愈: 缺啥补啥
-    ensure_hostkeys
-    if [ ! -x "$RPXY_BIN" ]; then rpxy_install >/dev/null 2>&1 && return 0; fi
-    ensure_tunc_installed >/dev/null 2>&1
     return 0
 }
 
-# ---------------------------------------------------------------- 运行管理 --
-pid_of() { [ -f "$RUN_DIR/$1.pid" ] && cat "$RUN_DIR/$1.pid" 2>/dev/null; }
+# ------------------------------------------------------------ supervisord --
+sup_ok() { have supervisorctl && supervisorctl pid >/dev/null 2>&1; }
 
-proc_start_time() { # /proc/<pid>/stat 第 22 字段(启动时刻), 身份校验防 pid 复用
-    awk '{ i=0; for(;i<length($0);i++) if(substr($0,i+1,1)==")") last=i;
-           n=split(substr($0,last+2), a, " "); print (n>=20 ? a[20] : -1) }' \
-        "/proc/$1/stat" 2>/dev/null || echo -1
+svc_state() { # 输出 RUNING/STOPPED/FATAL/EXITED/... 或 ""
+    supervisorctl status "$1" 2>/dev/null | awk '{print $2}'
 }
 
-alive_owned() {
-    local name="$1" p="$2" rec now
-    [ -n "$p" ] && [ -d "/proc/$p" ] || return 1
-    rec=$(cat "$RUN_DIR/$name.ptime" 2>/dev/null)
-    case "$rec" in ''|*[!0-9]*) return 1 ;; esac
-    [ "$rec" -gt 0 ] || return 1
-    now=$(proc_start_time "$p")
-    case "$now" in ''|*[!0-9]*) return 0 ;; esac
-    [ "$now" -le 0 ] && return 0
-    [ "$now" = "$rec" ]
+svc_pid() {
+    supervisorctl status "$1" 2>/dev/null | sed -n 's/.*pid \([0-9]*\).*/\1/p'
 }
 
-is_running() {
-    local p
-    p=$(pid_of "$1")
-    [ -n "$p" ] && alive_owned "$1" "$p"
-}
+svc_is_running() { [ "$(svc_state "$1")" = RUNNING ]; }
 
-is_stopped_by_user() { [ -f "$RUN_DIR/$1.stopped" ]; }
-
-pgrep_alive() { # 兜底: 按 cmdline 找存活的既有实例(平台/别的路径拉起的也认)
-    local pat="$1" p comm cl
-    for p in $(pgrep -f -- "$pat" 2>/dev/null); do
-        [ "$p" = "$$" ] && continue
-        comm=$(cat "/proc/$p/comm" 2>/dev/null) || continue
-        case $comm in
-            bash|sh|dash|pgrep|grep|awk|ps|sed|tail|acc)
-                cl=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)
-                case $cl in *"$pat"*) continue ;; esac ;;
-        esac
-        printf '%s\n' "$p"
-        return 0
-    done
-    return 1
-}
-
-sshd_cmd() {
-    load_conf
-    printf '%s -D -e' "$SSHD_BIN"
-}
-
-prog_cmd() { # 输出程序的启动命令（来自 programs.conf）
-    local name="$1" line rest n c
-    while IFS= read -r line; do
-        case "$line" in ''|\#*) continue ;; esac
-        n=${line%%|*}; rest=${line#*|}; c=${rest#*|}
-        [ "$n" = "$name" ] && { printf '%s' "$c"; return 0; }
-    done < "$PROGRAMS"
-    return 1
-}
-
-rotate_log() {
-    local f="$LOG_DIR/$1.log"
-    [ -f "$f" ] || return 0
-    [ "$(wc -c < "$f")" -gt 2097152 ] && mv -f "$f" "$f.old" 2>/dev/null
+svc_act() { # svc_act <start|stop|restart> <name> — 友好消息
+    local op="$1" name="$2" out
+    out=$(supervisorctl "$op" "$name" 2>&1)
+    case "$out" in
+        *ALREADY_STARTED*) warn "» $name 已在运行" ;;
+        *NOT_RUNNING*)     warn "» $name 本来就未运行" ;;
+        *"ERROR"*)         err "» $name 操作失败: $(printf '%s' "$out" | tail -1)" ;;
+        *)                 ok "» $name ${op}ed" ;;
+    esac
     return 0
 }
 
-start_prog() { # start_prog <name> → 0=成功启动
-    local name="$1" cmd pid now i
-    if is_running "$name"; then ok "» $name 已在运行 (pid $(pid_of "$name"))"; return 0; fi
-    # 兜底收编: 别的路径已拉起的实例(如 sshx 后台启动的 sshd), 记账后直接认领
-    case "$name" in
-        sshd) if p=$(pgrep_alive "$SSHD_MATCH"); then
-                  echo "$p" > "$RUN_DIR/sshd.pid"; proc_start_time "$p" > "$RUN_DIR/sshd.ptime" 2>/dev/null
-                  ok "» sshd 已收编现有实例 (pid $p)"; return 0; fi ;;
-    esac
-    case "$name" in
-        sshd)         cmd=$(sshd_cmd) ;;
-        "$PROG_TUN")  cmd="exec env TUNNEL_TOKEN=\"\$(cat $TUNC_TOKEN_FILE 2>/dev/null)\" $TUNC_BIN tunnel --no-autoupdate run" ;;
-        "$PROG_RPXY") cmd="$RPXY_BIN --config $RPXY_CONF --log-dir $LOG_DIR" ;;
-        *)            cmd=$(prog_cmd "$name") || { err "» 未知程序: $name"; return 1; } ;;
-    esac
-    case "$name" in
-        "$PROG_TUN") [ -s "$TUNC_TOKEN_FILE" ] || { err "» tunc 无 Token (/etc/tunc/token 为空), 先 acc token <TOKEN>"; return 1; } ;;
-        "$PROG_RPXY")
-            [ -x "$RPXY_BIN" ] || { rpxy_install || { err "» rpxy-l4 二进制缺失且安装失败"; return 1; }; }
-            [ -f "$RPXY_CONF" ] || rpxy_write_toml || return 1 ;;
-    esac
-    rotate_log "$name"
-    rm -f "$RUN_DIR/$name.stopped" "$RUN_DIR/$name.retry" "$RUN_DIR/$name.fail"
-    now=$(ts)
-    mkdir -p /run/sshd 2>/dev/null; chmod 755 /run/sshd 2>/dev/null
-    if printf '%s' "$cmd" | grep -q '[$;&|`<>()]'; then
-        setsid bash -c "$cmd" >>"$LOG_DIR/$name.log" 2>&1 &
-    else
-        setsid bash -c "exec $cmd" >>"$LOG_DIR/$name.log" 2>&1 &
-    fi
-    pid=$!
-    echo "$pid" > "$RUN_DIR/$name.pid"
-    proc_start_time "$pid" > "$RUN_DIR/$name.ptime" 2>/dev/null
-    echo "$now" > "$RUN_DIR/$name.start"
-    i=0
-    while [ "$i" -lt 20 ] && [ -d "/proc/$pid" ]; do sleep 0.1; i=$((i+1)); done
-    if [ -d "/proc/$pid" ]; then
-        ok "» $name 已启动 (pid $pid)"
-        return 0
-    fi
-    err "» $name 启动失败，日志: acc log $name"
-    return 1
+svc_pid_of_prog() { # 从 ini 拿不到 pid, 直接用 supervisorctl
+    svc_pid "$1"
 }
 
-stop_prog() { # stop_prog <name> [silent]
-    local name="$1" p i
-    is_stopped_by_user "$name" && [ -z "$2" ] && { ok "» $name 本来就未运行"; return 0; }
-    p=$(pid_of "$name")
-    if [ -z "$p" ] || [ ! -d "/proc/$p" ]; then
-        # 按 cmdline 兜底找(sshd master 改写 argv / 手动拉起的实例)
-        case "$name" in
-            sshd)        p=$(pgrep_alive "$SSHD_MATCH") ;;
-            "$PROG_TUN") p=$(pgrep_alive "$TUNC_BIN tunnel") ;;
-            "$PROG_RPXY") p=$(pgrep_alive "$RPXY_BIN --config") ;;
-        esac
-        if [ -z "$p" ]; then
-            rm -f "$RUN_DIR/$name.pid"
-            [ -z "$2" ] && ok "» $name 未在运行"
-            [ -z "$2" ] && touch "$RUN_DIR/$name.stopped"
+sup_reload() { # reread + update, 显示变更组
+    local out1 out2
+    out1=$(supervisorctl reread 2>&1)
+    out2=$(supervisorctl update 2>&1)
+    printf '%s\n' "$out1" | grep -q "error" && { err "» reread 失败: $out1"; return 1; }
+    ok "» 配置已应用 (reread+update)"
+    [ -n "$(printf '%s\n' "$out2" | tr -d '\n')" ] && printf '%s\n' "$out2" | sed 's/^/    /'
+    return 0
+}
+
+sup_autostart() { # sup_autostart <program> <true|false> — 改 ini 的 autostart (不 reload)
+    local name="$1" val="$2" f
+    for f in "$SUP_CORE_CONF" "$SUP_USER_CONF"; do
+        [ -f "$f" ] || continue
+        if grep -q "^\[program:$name\]" "$f"; then
+            if grep -A15 "^\[program:$name\]" "$f" | grep -q "^autostart="; then
+                awk -v n="$name" -v v="$val" '
+                    $0 == "[program:" n "]" { insec=1 }
+                    insec && /^autostart=/ { print "autostart=" v; insec=0; next }
+                    { print }
+                ' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+            else
+                printf 'autostart=%s\n' "$val" >> "$f"   # 落在文件尾, 不影响 (INI 键序无关)
+            fi
             return 0
         fi
-    fi
-    kill -TERM "-$p" 2>/dev/null
-    kill -TERM "$p" 2>/dev/null
-    i=0
-    while [ "$i" -lt 10 ] && [ -d "/proc/$p" ]; do sleep 0.5; i=$((i+1)); done
-    if [ -d "/proc/$p" ]; then
-        kill -KILL "-$p" 2>/dev/null
-        kill -KILL "$p" 2>/dev/null
-        sleep 0.5
-    fi
-    rm -f "$RUN_DIR/$name.pid"
-    touch "$RUN_DIR/$name.stopped"
-    [ -z "$2" ] && ok "» $name 已停止"
-    return 0
-}
-
-restart_prog() {
-    stop_prog "$1" silent
-    rm -f "$RUN_DIR/$1.stopped"
-    sleep 0.5
-    start_prog "$1"
-}
-
-# ------------------------------------------------------------------ 守护 --
-supervise_check() { # 崩溃检测 + 退避重启
-    local n="$1" now last fails delay
-    is_running "$n" && return 0
-    now=$(ts)
-    if [ -f "$RUN_DIR/$n.retry" ] && [ "$now" -lt "$(cat "$RUN_DIR/$n.retry")" ]; then return 0; fi
-    last=$(cat "$RUN_DIR/$n.start" 2>/dev/null || echo 0)
-    if [ "$last" -gt 0 ] && [ $((now - last)) -lt 20 ]; then
-        fails=$(( $(cat "$RUN_DIR/$n.fail" 2>/dev/null || echo 0) + 1 ))
-        echo "$fails" > "$RUN_DIR/$n.fail"
-        delay=$((fails * 10)); [ "$delay" -gt 120 ] && delay=120
-        echo $((now + delay)) > "$RUN_DIR/$n.retry"
-        dlog "守护: $n 异常退出(存活<20s)，${delay}s 后重试(第${fails}次)"
-        return 0
-    fi
-    echo 0 > "$RUN_DIR/$n.fail" 2>/dev/null
-    dlog "守护: 启动 $n"
-    start_prog "$n" >/dev/null 2>&1 || dlog "守护: $n 启动失败"
-}
-
-supervise_once() {
-    load_conf
-    # 顺序很关键: 分流模式下 rpxy 必须先拿到公网端口, 否则 sshd 先绑上会竞争
-    if [ "$(conf_get RPXY_ENABLED 1)" = 1 ]; then
-        [ -x "$RPXY_BIN" ] || rpxy_install >/dev/null 2>&1
-        is_stopped_by_user "$PROG_RPXY" || supervise_check "$PROG_RPXY"
-    fi
-    is_stopped_by_user sshd || { [ -x "$SSHD_BIN" ] && supervise_check sshd; }
-    if [ -x "$TUNC_BIN" ] && [ -s "$TUNC_TOKEN_FILE" ] && ! is_stopped_by_user "$PROG_TUN"; then
-        supervise_check "$PROG_TUN"
-    fi
-    # 用户程序
-    local line n rest auto
-    while IFS= read -r line; do
-        case "$line" in ''|\#*) continue ;; esac
-        n=${line%%|*}; rest=${line#*|}; auto=${rest%%|*}
-        [ "$auto" = 1 ] || [ -f "$RUN_DIR/$n.pid" ] || continue
-        is_stopped_by_user "$n" && continue
-        supervise_check "$n"
-    done < "$PROGRAMS"
-    return 0
-}
-
-bootstrap() { # 守护启动前的引导 (全部幂等)
-    init_dirs
-    default_conf
-    seed_env || true
-    apply_sshd_bind 2>/dev/null
-    ensure_binaries || dlog "引导: 部分组件缺失(守护会自愈重试)"
-    [ -f "$ROUTES" ] || { rpxy_ensure_ssh_route; rpxy_write_toml; }
-    [ -f "$RPXY_CONF" ] || rpxy_write_toml
-    return 0
-}
-
-daemon_main() {
-    bootstrap
-    local dpid
-    dpid=$(cat "$RUN_DIR/daemon.pid" 2>/dev/null)
-    if [ -n "$dpid" ] && [ -d "/proc/$dpid" ] && [ "$dpid" != "$$" ]; then
-        dlog "守护: 已有实例在运行 (pid $dpid), 本实例退出"
-        exit 0
-    fi
-    echo "$$" > "$RUN_DIR/daemon.pid"
-    rm -f "$RUN_DIR"/*.stopped 2>/dev/null
-    local pf
-    for pf in "$RUN_DIR"/*.pid; do
-        [ -f "$pf" ] || continue
-        case "$pf" in */daemon.pid) continue ;; esac
-        [ -f "${pf%.pid}.ptime" ] || { dlog "守护: 清理无 ptime 的旧 pid 文件 $(basename "$pf")"; rm -f "$pf"; }
     done
-    dlog "守护: 启动 (pid $$, 扫描间隔 ${SCAN_INTERVAL}s)"
-    trap 'dlog "守护: 收到终止信号, 退出"; exit 0' TERM INT
-    while :; do
-        supervise_once
-        sleep "$SCAN_INTERVAL"
+    return 1
+}
+
+sup_inifile() { # sup_inifile <program> → 输出定义它的 ini 文件路径
+    local f
+    for f in "$SUP_CORE_CONF" "$SUP_USER_CONF"; do
+        [ -f "$f" ] && grep -q "^\[program:$1\]" "$f" && { printf '%s' "$f"; return 0; }
     done
+    return 1
+}
+
+# ------------------------------------------------------------ 程序注册 --
+valid_name() { case "$1" in ''|*[!a-zA-Z0-9_-]*|sshd|tunc|rpxy-l4|acc|supervisord) return 1 ;; *) return 0 ;; esac; }
+
+prog_add() { # prog_add <name> <command> [directory] [autostart]
+    local name="$1" cmd="$2" dir="$3" auto="${4:-true}"
+    valid_name "$name" || { err "程序名只能含字母/数字/-/_，且不能用内置名 (sshd/tunc/rpxy-l4)"; return 1; }
+    sup_inifile "$name" >/dev/null && { err "程序 $name 已存在 (acc del $name 先删除)"; return 1; }
+    [ -n "$cmd" ] || { err "启动命令不能为空"; return 1; }
+    {
+        printf '\n[program:%s]\n' "$name"
+        printf 'command=%s\n' "$cmd"
+        [ -n "$dir" ] && [ -d "$dir" ] && printf 'directory=%s\n' "$dir"
+        printf 'autostart=%s\nautorestart=true\nstartsecs=3\nstartretries=5\n' "$auto"
+        printf 'priority=99\nstopasgroup=true\nkillasgroup=true\nexitcodes=0\n'
+        printf 'stdout_logfile=%s/%s.log\nstderr_logfile=%s/%s.err.log\n' "$LOG_DIR" "$name" "$LOG_DIR" "$name"
+        printf 'stdout_logfile_maxbytes=5MB\nstdout_logfile_backups=2\n'
+    } >> "$SUP_USER_CONF"
+    sup_reload || { warn "» 配置写入失败, 请检查 $SUP_USER_CONF"; return 1; }
+    ok "» 已注册 $name: $cmd"
+    svc_is_running "$name" || supervisorctl start "$name" >/dev/null 2>&1 && ok "» $name 已启动"
+    warn "  (acc disable $name 可关闭开机自启)"
+    return 0
+}
+
+prog_del() { # prog_del <name>
+    local name="$1" f
+    f=$(sup_inifile "$name") || { err "未知程序: $name"; return 1; }
+    [ "$f" = "$SUP_USER_CONF" ] || { err "$name 是核心服务, 请用 acc stop $name 停止"; return 1; }
+    awk -v n="$name" '
+        $0 == "[program:" n "]" { skip=1; blank=0; next }
+        skip && /^\[program:/ { skip=0 }
+        skip && NF==0 { blank++; if (blank>1) next; next }
+        skip && NF>0 { blank=0 }
+        { print }
+    ' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+    sup_reload >/dev/null 2>&1
+    rm -f "$LOG_DIR/$name.log" "$LOG_DIR/$name.err.log"
+    ok "» 已删除 $name"
+    return 0
+}
+
+prog_autostart() { # prog_autostart <enable|disable> <name>
+    local op="$1" name="$2" val
+    sup_inifile "$name" >/dev/null || { err "未知程序: $name"; return 1; }
+    case "$op" in
+        enable)  val=true ;;
+        disable) val=false ;;
+    esac
+    sup_autostart "$name" "$val"
+    sup_reload >/dev/null 2>&1
+    if [ "$op" = disable ] && svc_is_running "$name"; then
+        supervisorctl stop "$name" >/dev/null 2>&1
+    fi
+    ok "» $name 自启: $([ "$op" = enable ] && echo 开 || echo 关)"
+    return 0
 }
 
 # ------------------------------------------------------------ rpxy-l4 分流 --
@@ -466,8 +357,7 @@ rpxy_enabled() { load_conf; [ "$(conf_get RPXY_ENABLED 1)" = 1 ]; }
 rpxy_listen_port() { load_conf; printf '%s' "$(conf_get RPXY_PORT 8000)"; }
 rpxy_sshd_port() { load_conf; printf '%s' "$(conf_get SSH_PORT 2222)"; }
 rpxy_sshd_target() { printf '127.0.0.1:%s' "$(rpxy_sshd_port)"; }
-rpxy_running() { is_running "$PROG_RPXY"; }
-rpxy_ready()   { [ -x "$RPXY_BIN" ]; }
+rpxy_running() { svc_is_running "rpxy-l4"; }
 
 rpxy_arch() {
     case "$(uname -m)" in
@@ -478,9 +368,7 @@ rpxy_arch() {
 
 is_elf() { [ -s "$1" ] && [ "$(od -An -tx1 -N4 "$1" 2>/dev/null | tr -d ' \n')" = "7f454c46" ]; }
 
-fetch_to() { # fetch_to <url> <dest>
-    curl -fsSL --retry 2 --connect-timeout 15 -o "$2" "$1" 2>/dev/null
-}
+fetch_to() { curl -fsSL --retry 2 --connect-timeout 15 -o "$2" "$1" 2>/dev/null; }
 
 rpxy_remote_version() {
     local v
@@ -528,7 +416,6 @@ rpxy_commit() {
     ok "  rpxy-l4 v$2 已安装 (来源: $3)"
 }
 
-# ------------------------------------------------------------------ 路由表 --
 rpxy_routes_lines() { [ -f "$ROUTES" ] && grep -v -E '^[[:space:]]*(#|$)' "$ROUTES" 2>/dev/null; return 0; }
 rpxy_route_field() { printf '%s' "$1" | cut -d'|' -f"$2"; }
 
@@ -548,10 +435,18 @@ rpxy_has_proto() {
     return 0
 }
 
+rpxy_write_routes_text() {
+    local body="$1" tmp="$ROUTES.tmp"
+    { printf '# acc 路由表 — 每行: 名称|协议|目标|负载均衡|SNI|ALPN|UDP空闲秒\n'
+      printf '# 协议: ssh(单条) | tls(可多条,按SNI/ALPN) | http(单条) | socks5 | quic | wireguard(单条)\n'
+      [ -n "$body" ] && printf '%s\n' "$body"
+    } > "$tmp" && mv "$tmp" "$ROUTES"
+    chmod 600 "$ROUTES" 2>/dev/null
+}
+
 rpxy_ensure_ssh_route() { # ssh 路由永远指向当前 sshd 端口 (不存在则创建)
-    local lines target
+    local lines target has=0 l
     target=$(rpxy_sshd_target)
-    local has=0
     while IFS= read -r l; do
         [ "$(rpxy_route_field "$l" 1)" = ssh ] && has=1
     done < <(rpxy_routes_lines)
@@ -567,15 +462,6 @@ rpxy_ensure_ssh_route() { # ssh 路由永远指向当前 sshd 端口 (不存在�
         lines=$(printf 'ssh|ssh|%s|none|||\n' "$target"; rpxy_routes_lines)
     fi
     rpxy_write_routes_text "$lines"
-}
-
-rpxy_write_routes_text() {
-    local body="$1" tmp="$ROUTES.tmp"
-    { printf '# acc 路由表 — 每行: 名称|协议|目标|负载均衡|SNI|ALPN|UDP空闲秒\n'
-      printf '# 协议: ssh(单条) | tls(可多条,按SNI/ALPN) | http(单条) | socks5 | quic | wireguard(单条)\n'
-      [ -n "$body" ] && printf '%s\n' "$body"
-    } > "$tmp" && mv "$tmp" "$ROUTES"
-    chmod 600 "$ROUTES" 2>/dev/null
 }
 
 rpxy_write_toml() {
@@ -648,16 +534,8 @@ rpxy_valid_targets() {
     return 0
 }
 
-rpxy_start() {
-    [ -x "$RPXY_BIN" ] || { rpxy_install || return 1; }
-    [ -f "$RPXY_CONF" ] || rpxy_write_toml || return 1
-    start_prog "$PROG_RPXY"
-}
-
-rpxy_stop() { stop_prog "$PROG_RPXY" ${1:-}; }
-
 rpxy_reload_hint() {
-    rpxy_running && ok "  rpxy-l4 会自动热加载配置(约 10 秒), 现有连接会短暂中断"
+    svc_is_running "rpxy-l4" && ok "  rpxy-l4 会自动热加载配置(约 10 秒), 现有连接会短暂中断"
     return 0
 }
 
@@ -665,25 +543,27 @@ rpxy_enable() {
     rpxy_install || return 1
     init_dirs; ensure_hostkeys
     conf_put RPXY_ENABLED 1
+    sup_autostart "rpxy-l4" true
     load_conf
     rpxy_ensure_ssh_route
     rpxy_write_toml
     ok "已启用 rpxy-l4 分流:"
     ok "  公网端口 $(rpxy_listen_port) → rpxy-l4  (识别 SSH/TLS/HTTP/... 后分发)"
     ok "  sshd 监听 127.0.0.1:$(rpxy_sshd_port) (仅本机, 由 rpxy 转发)"
-    warn "  重启 sshd 与 rpxy 使其生效 ..."
     apply_sshd_bind
-    restart_prog sshd >/dev/null 2>&1
-    rpxy_stop silent
-    rpxy_start
+    supervisorctl restart "rpxy-l4" >/dev/null 2>&1
+    supervisorctl start  "rpxy-l4" >/dev/null 2>&1
+    supervisorctl restart sshd >/dev/null 2>&1
+    return 0
 }
 
 rpxy_disable() {
-    rpxy_stop silent
+    supervisorctl stop "rpxy-l4" >/dev/null 2>&1
+    sup_autostart "rpxy-l4" false
     conf_put RPXY_ENABLED 0
     ok "已关闭 rpxy-l4 分流, sshd 直接接管公网端口 $(rpxy_listen_port)"
     apply_sshd_bind
-    restart_prog sshd >/dev/null 2>&1
+    supervisorctl restart sshd >/dev/null 2>&1
     return 0
 }
 
@@ -710,7 +590,7 @@ rpxy_overview() {
     fi
     printf '  版本/二进制: %s / %s\n' "$(rpxy_local_version)" "$([ -x "$RPXY_BIN" ] && echo OK || echo 缺失)"
     printf '  配置: %s%s\n' "$RPXY_CONF" "$([ -f "$RPXY_CONF" ] && echo '' || echo ' (未生成)')"
-    printf '  日志: %s/rpxy-l4.log\n' "$LOG_DIR"
+    printf '  日志: %s/rpxy-l4.log (+ .err.log)\n' "$LOG_DIR"
     cnt=$(rpxy_routes_lines | wc -l | tr -d ' ')
     printf '  路由: %s 条\n' "$cnt"
     while IFS= read -r l; do
@@ -727,19 +607,19 @@ rpxy_overview() {
 }
 
 rpxy_connect_info() {
-    local host u
+    load_conf
+    local host ppub
     host=$(conf_get ACC_PUBLIC_HOST in.shulker.in)
-    local ppub; ppub=$(conf_get ACC_PUBLIC_PORT "")
-    u=root
+    ppub=$(conf_get ACC_PUBLIC_PORT "")
     printf '  ── 连接与测试 ──────────────────────────────────\n'
     if rpxy_enabled; then
-        printf '  SSH(公网): ssh -p %s %s@%s  (rpxy-l4 → 127.0.0.1:%s)\n' \
-            "${ppub:-$(rpxy_listen_port)}" "$u" "$host" "$(rpxy_sshd_port)"
+        printf '  SSH(公网): ssh -p %s root@%s  (rpxy-l4 → 127.0.0.1:%s)\n' \
+            "${ppub:-$(rpxy_listen_port)}" "$host" "$(rpxy_sshd_port)"
     else
-        printf '  SSH(公网): ssh -p %s %s@%s  (sshd 直连)\n' "${ppub:-$(rpxy_listen_port)}" "$u" "$host"
+        printf '  SSH(公网): ssh -p %s root@%s  (sshd 直连)\n' "${ppub:-$(rpxy_listen_port)}" "$host"
     fi
-    printf '  SSH(隧道): 经 tunc 的 Cloudflare 入口 (配置指向本机 %s)\n' "$(rpxy_sshd_target)"
-    printf '  本机自测:  ssh -p %s %s@127.0.0.1\n' "$(rpxy_listen_port)" "$u"
+    printf '  SSH(隧道): 经 tunc 的 Cloudflare 入口 (指向本机 %s)\n' "$(rpxy_sshd_target)"
+    printf '  本机自测:  ssh -p %s root@127.0.0.1\n' "$(rpxy_listen_port)"
     printf '  TLS 自测:  openssl s_client -connect 127.0.0.1:%s -servername <SNI>\n' "$(rpxy_listen_port)"
     printf '  HTTP 自测: curl -v http://127.0.0.1:%s/\n' "$(rpxy_listen_port)"
     printf '  ────────────────────────────────────────────────\n'
@@ -803,7 +683,7 @@ rpxy_route_add_interactive() {
 }
 
 rpxy_route_edit_interactive() {
-    local name t lb sni alpn cur lb2 s2 a2 out l l2 targets
+    local name t lb sni alpn cur lb2 s2 a2 out l l2 targets idle p chk
     printf '  要修改的路由名: '; read -r name
     cur=$(rpxy_find_route "$name")
     [ -n "$cur" ] || { err "  未找到: $name"; return 1; }
@@ -813,7 +693,7 @@ rpxy_route_edit_interactive() {
     if [ -n "$t" ]; then rpxy_valid_targets "$t" || { err "  目标格式错误"; return 1; }; targets="$t"; fi
     lb2=$(rpxy_route_field "$cur" 4); [ -n "$lb2" ] || lb2=none
     printf '  新负载均衡 [%s]: ' "$lb2"; read -r lb
-    local chk=0; local p; for p in $RPXY_LB; do [ "$p" = "$lb" ] && chk=1; done
+    chk=0; for p in $RPXY_LB; do [ "$p" = "$lb" ] && chk=1; done
     [ "$chk" = 1 ] || lb="$lb2"
     sni=$(rpxy_route_field "$cur" 5); alpn=$(rpxy_route_field "$cur" 6)
     case "$(rpxy_route_field "$cur" 2)" in
@@ -821,7 +701,7 @@ rpxy_route_edit_interactive() {
             printf '  新 SNI [%s]: ' "$sni"; read -r s2; [ -n "$s2" ] && sni="$s2"
             printf '  新 ALPN [%s]: ' "$alpn"; read -r a2; [ -n "$a2" ] && alpn="$a2" ;;
     esac
-    local idle; idle=$(rpxy_route_field "$cur" 7)
+    idle=$(rpxy_route_field "$cur" 7)
     out=""
     while IFS= read -r l; do
         [ -n "$l" ] || continue
@@ -933,9 +813,9 @@ rpxy_cli() {
         ''|status) rpxy_overview ;;
         on|enable)  rpxy_enable ;;
         off|disable) rpxy_disable ;;
-        start)      rpxy_start ;;
-        stop)       rpxy_stop ;;
-        restart)    rpxy_stop silent; rpxy_start ;;
+        start)      supervisorctl start "rpxy-l4" && ok "» rpxy-l4 started" ;;
+        stop)       supervisorctl stop "rpxy-l4" && ok "» rpxy-l4 stopped" ;;
+        restart)    supervisorctl restart "rpxy-l4" && ok "» rpxy-l4 restarted" ;;
         conf|reload) rpxy_write_toml && ok "配置已重新生成(rpxy-l4 数秒内热加载)" ;;
         install)    rpxy_install force ;;
         port)
@@ -943,14 +823,14 @@ rpxy_cli() {
             conf_put RPXY_PORT "$1"
             apply_sshd_bind
             rpxy_write_toml; ok "rpxy 监听端口 → $1"
-            if rpxy_running; then rpxy_stop silent; rpxy_start; fi ;;
+            svc_is_running "rpxy-l4" && supervisorctl restart "rpxy-l4" >/dev/null 2>&1 ;;
         ssh-port)
             port_val "$1" || { err "用法: acc rpxy ssh-port <sshd 回环端口>"; return 1; }
             conf_put SSH_PORT "$1"; rpxy_ensure_ssh_route; rpxy_write_toml
-            ok "sshd → 127.0.0.1:$1"
             apply_sshd_bind
-            restart_prog sshd >/dev/null 2>&1
-            if rpxy_running; then rpxy_stop silent; rpxy_start; fi ;;
+            ok "sshd → 127.0.0.1:$1"
+            supervisorctl restart sshd >/dev/null 2>&1
+            svc_is_running "rpxy-l4" && supervisorctl restart "rpxy-l4" >/dev/null 2>&1 ;;
         add)   rpxy_add_cli "$@" ;;
         del|rm) rpxy_del_cli "$1" ;;
         routes) rpxy_routes_lines ;;
@@ -959,8 +839,6 @@ rpxy_cli() {
 }
 
 # ------------------------------------------------------------------ 公钥 --
-KEYS="/root/.ssh/authorized_keys"
-
 cmd_key_list() {
     echo "  ── authorized_keys ─────────────────────────────"
     local i=1
@@ -981,12 +859,11 @@ cmd_key_add() {
     fi
     case "$key" in
         ssh-*|ecdsa-*|sk-*)
-            grep -qsFx "$key" "$KEYS" && { warn "  已存在，跳过"; return 1; }
+            grep -qsxF "$key" "$KEYS" && { warn "  已存在，跳过"; return 1; }
             mkdir -p /root/.ssh && chmod 700 /root/.ssh
             printf '%s\n' "$key" >> "$KEYS"
             chmod 600 "$KEYS" 2>/dev/null
-            ok "  公钥已添加"
-            warn "  提示: sshd 运行中, 公钥即时生效(每连接重读)"
+            ok "  公钥已添加 (sshd 每连接重读, 即时生效)"
             ;;
         *) err "  不是有效的公钥格式"; return 1 ;;
     esac
@@ -1005,8 +882,8 @@ cmd_key_del() {
 
 cmd_key_reset() {
     local key
-    if [ -n "${SSH_PUBLIC_KEY:-}" ]; then
-        key="$SSH_PUBLIC_KEY"
+    if [ -n "$ENV_SSH_PUBLIC_KEY" ]; then
+        key="$ENV_SSH_PUBLIC_KEY"
     elif [ -f "$SEED_ENV" ]; then
         key=$(sed -n 's/.*{SSH_PUBLIC_KEY:\([^}]*\)}.*/\1/p' "$SEED_ENV" | head -1)
     fi
@@ -1018,106 +895,76 @@ cmd_key_reset() {
     fi
 }
 
-# ------------------------------------------------------------------ 程序 --
-valid_name() { case "$1" in ''|*[!a-zA-Z0-9_-]*|sshd|daemon|acc|tunc|rpxy-l4) return 1 ;; *) return 0 ;; esac; }
-
-cmd_add() {
-    local name="$1"; shift
-    local cmd="$*"
-    valid_name "$name" || { err "程序名只能含字母/数字/-/_，且不能叫 sshd/daemon/acc/tunc/rpxy-l4"; return 1; }
-    prog_cmd "$name" >/dev/null && { err "程序 $name 已存在 (先 acc del $name)"; return 1; }
-    [ -n "$cmd" ] || { err "用法: acc add <名称> <启动命令...>"; return 1; }
-    init_dirs
-    printf '%s|1|%s\n' "$name" "$cmd" >> "$PROGRAMS"
-    ok "» 已注册 $name: $cmd"
-    start_prog "$name"
-    warn "  (acc disable $name 可关闭开机自启)"
-}
-
-cmd_del() {
-    local name="$1"
-    prog_cmd "$name" >/dev/null || { err "未知程序: $name"; return 1; }
-    stop_prog "$name" silent
-    grep -v "^$name|" "$PROGRAMS" > "$PROGRAMS.tmp"
-    mv "$PROGRAMS.tmp" "$PROGRAMS"
-    rm -f "$RUN_DIR/$name.pid" "$RUN_DIR/$name.stopped"
-    ok "» 已删除 $name"
-}
-
-cmd_autostart() {
-    local op="$1" name="$2" line n rest auto c
-    prog_cmd "$name" >/dev/null || { err "未知程序: $name"; return 1; }
-    : > "$PROGRAMS.tmp"
-    while IFS= read -r line; do
-        case "$line" in ''|\#*) continue ;; esac
-        n=${line%%|*}; rest=${line#*|}; auto=${rest%%|*}; c=${rest#*|}
-        if [ "$n" = "$name" ]; then
-            [ "$op" = enable ] && auto=1 || auto=0
-            [ "$op" = enable ] && rm -f "$RUN_DIR/$name.stopped"
-        fi
-        printf '%s|%s|%s\n' "$n" "$auto" "$c" >> "$PROGRAMS.tmp"
-    done < "$PROGRAMS"
-    mv "$PROGRAMS.tmp" "$PROGRAMS"
-    ok "» $name 自启: $([ "$op" = enable ] && echo 开 || echo 关)"
-}
-
-# ------------------------------------------------------------------ 状态 --
-fmt_status() {
-    local name="$1" st pid rss
-    if is_running "$name"; then
-        st="运行中"; pid=$(pid_of "$name")
-        rss=$(grep VmRSS "/proc/$pid/status" 2>/dev/null | awk '{print $2}')
-        [ -n "$rss" ] && rss="$((rss/1024))MB" || rss="-"
-        printf '  %-10s %s%-6s%s pid=%-7s mem=%-8s' "$name" "$GRN" "$st" "$NC" "$pid" "$rss"
-    elif is_stopped_by_user "$name"; then
-        printf '  %-10s %s%-6s%s pid=-       mem=-      ' "$name" "$YLW" "已停止" "$NC"
+# ------------------------------------------------------------------ token --
+cmd_token() {
+    local tok="${1:-}"
+    if [ -z "$tok" ]; then
+        printf '  粘贴 Tunnel Token (支持整串 "cloudflared.exe service install eyJ..."): '
+        read -r tok
+    fi
+    [ -n "$tok" ] || { err "  Token 不能为空"; return 1; }
+    tok=$(TUNNEL_TOKEN="$tok" seed_token)
+    [ -n "$tok" ] || { err "  Token 解析结果为空"; return 1; }
+    mkdir -p /etc/tunc
+    printf '%s' "$tok" > "$TUNC_TOKEN_FILE"
+    chmod 600 "$TUNC_TOKEN_FILE"
+    ok "  Token 已写入 $TUNC_TOKEN_FILE ($(printf '%s' "$tok" | cut -c1-8)****)"
+    if svc_is_running tunc; then
+        supervisorctl restart tunc >/dev/null 2>&1 && ok "» tunc 已重启"
     else
-        printf '  %-10s %s%-6s%s pid=-       mem=-      ' "$name" "$RED" "未运行" "$NC"
+        supervisorctl start tunc >/dev/null 2>&1 && ok "» tunc 已启动"
     fi
 }
 
-cmd_status() {
+ensure_tunc_installed() { # 镜像构建时已装; 运行期缺失则重装并重新打补丁
+    [ -x "$TUNC_BIN" ] && [ -x "$TUNC_MGR" ] && return 0
+    local tok; tok=$(seed_token)
+    [ -n "$tok" ] || { warn "tunc 未安装且无 TUNNEL_TOKEN"; return 1; }
+    if [ -f "$ACC_BASE/tunc-install.sh" ]; then
+        bash "$ACC_BASE/tunc-install.sh" --token "$tok" >/dev/null 2>&1 \
+            && [ -x /usr/local/sbin/patch-tunc-supervisor.sh ] \
+            && /usr/local/sbin/patch-tunc-supervisor.sh "$TUNC_MGR" >/dev/null 2>&1
+        return 0
+    fi
+    if have curl; then
+        curl -fsSL "$TUNC_URL" -o "$ACC_BASE/tunc-install.sh" 2>/dev/null || return 1
+        bash "$ACC_BASE/tunc-install.sh" --token "$tok" >/dev/null 2>&1 \
+            && [ -x /usr/local/sbin/patch-tunc-supervisor.sh ] \
+            && /usr/local/sbin/patch-tunc-supervisor.sh "$TUNC_MGR" >/dev/null 2>&1
+    fi
+}
+
+# ------------------------------------------------------------------ 信息 --
+svc_overview() {
     load_conf
-    echo "  ── acc 状态 v$ACC_VER (shulker-devspace) ───────"
-    local dp; dp=$(cat "$RUN_DIR/daemon.pid" 2>/dev/null)
-    if [ -n "$dp" ] && [ -d "/proc/$dp" ]; then
-        printf '  守护进程        %s%-6s%s pid=%s\n' "$GRN" "运行中" "$NC" "$dp"
-    else
-        printf '  守护进程        %s%-6s%s (镜像启动命令应为: acc daemon)\n' "$RED" "停止" "$NC"
+    echo "  ── 服务总览 (init: supervisord) ────────────────"
+    if ! sup_ok; then
+        printf '  supervisord     %s未运行%s (容器 init 异常!)\n' "$RED" "$NC"
+        echo "  ────────────────────────────────────────────────"
+        return 0
     fi
+    printf '  supervisord     %s运行中%s\n' "$GRN" "$NC"
     echo "  ────────────────────────────────────────────────"
-    if [ "$(conf_get RPXY_ENABLED 1)" = 1 ]; then
-        fmt_status sshd; printf ' (分流模式: 仅 127.0.0.1:%s, 公网由 rpxy-l4 转发)\n' "$(conf_get SSH_PORT 2222)"
-        if rpxy_running; then
-            printf '  %-10s %s%-6s%s pid=%-7s (公网 %s · %s 条路由)\n' \
-                "$PROG_RPXY" "$GRN" "运行中" "$NC" "$(pid_of "$PROG_RPXY")" \
-                "$(rpxy_listen_port)" "$(rpxy_routes_lines | wc -l | tr -d ' ')"
-        else
-            printf '  %-10s %s%-6s%s (公网 %s 未被接管!)\n' \
-                "$PROG_RPXY" "$RED" "未运行" "$NC" "$(rpxy_listen_port)"
-        fi
-    else
-        fmt_status sshd; printf ' (SSH 直接监听公网 %s)\n' "$(conf_get RPXY_PORT 8000)"
-    fi
-    if [ -x "$TUNC_BIN" ]; then
-        if is_running "$PROG_TUN"; then
-            printf '  %-10s %s%-6s%s pid=%-7s (Cloudflare Tunnel)\n' "$PROG_TUN" "$GRN" "运行中" "$NC" "$(pid_of "$PROG_TUN")"
-        elif [ -s "$TUNC_TOKEN_FILE" ]; then
-            printf '  %-10s %s%-6s%s (Token 已配置)\n' "$PROG_TUN" "$RED" "未运行" "$NC"
-        else
-            printf '  %-10s %s%-6s%s (未配置 Token: acc token <TOKEN>)\n' "$PROG_TUN" "$YLW" "未配置" "$NC"
-        fi
-    else
-        printf '  %-10s %s%-6s%s (未安装, Token 配置后自动安装)\n' "$PROG_TUN" "$YLW" "未安装" "$NC"
-    fi
-    local line n rest auto c
-    while IFS= read -r line; do
-        case "$line" in ''|\#*) continue ;; esac
-        n=${line%%|*}; rest=${line#*|}; auto=${rest%%|*}; c=${rest#*|}
-        fmt_status "$n"
-        [ "$auto" = 1 ] && printf ' [自启]' || printf ' [手动]'
-        printf ' %s\n' "$(printf '%s' "$c" | cut -c1-60)"
-    done < "$PROGRAMS"
+    local line name state rest st info
+    supervisorctl status 2>/dev/null | while IFS= read -r line; do
+        name=$(printf '%s' "$line" | awk '{print $1}')
+        state=$(printf '%s' "$line" | awk '{print $2}')
+        rest=$(printf '%s' "$line" | cut -d' ' -f3-)
+        case "$state" in
+            RUNNING) st="${GRN}运行中${NC}"
+                     info=$(printf '%s' "$line" | sed -n 's/.*pid \([0-9]*\), uptime \([0-9:]*\).*/pid \1 · 已跑 \2/p') ;;
+            FATAL)   st="${RED}启动失败${NC}"; info=$(printf '%s' "$rest" | cut -c1-42) ;;
+            STOPPED|EXITED) st="${YLW}已停止${NC}"; info=$(printf '%s' "$rest" | cut -c1-42) ;;
+            BACKOFF) st="${YLW}重试中${NC}"; info=$(printf '%s' "$rest" | cut -c1-42) ;;
+            STARTING|STOPPING) st="${YLW}$state${NC}"; info="" ;;
+            *) st="$state"; info="$rest" ;;
+        esac
+        printf '  %-10s %b %s\n' "$(pad "$name" 10)" "$st" "$info"
+    done
+    echo "  ────────────────────────────────────────────────"
+    printf '  %b sshd=SSH 服务(回环 %s) · tunc=CF 隧道 · rpxy-l4=公网分流\n' "$DIM" "$(conf_get SSH_PORT 2222)"
+    printf '  分流: '
+    rpxy_status_line; printf '%b\n' "$NC"
     echo "  ────────────────────────────────────────────────"
 }
 
@@ -1127,6 +974,7 @@ cmd_info() {
     echo "  主机名: $(hostname 2>/dev/null)"
     echo "  内核:   $(uname -sr)  $(uname -m)"
     echo "  系统:   $(grep PRETTY_NAME /etc/os-release 2>/dev/null | cut -d\" -f2)"
+    echo "  init:   supervisord (PID $(supervisorctl pid supervisord 2>/dev/null || echo 1))"
     echo "  运行:   $(uptime 2>/dev/null | sed 's/.*up //' || cat /proc/uptime)"
     echo "  内存:   $(free -m 2>/dev/null | awk '/Mem:/{print $2"MB 总 / "$3"MB 用 / "$7"MB 可用"}')"
     echo "  磁盘:   $(df -h / 2>/dev/null | awk 'NR==2{print $3"/"$2" ("$5")"}')"
@@ -1134,7 +982,7 @@ cmd_info() {
     ip=$(curl -fsSL --max-time 5 https://api.ipify.org 2>/dev/null)
     echo "  出口IP: ${ip:-未知}"
     echo "  用户:   $(id -un) (uid $(id -u))  HOME=$HOME"
-    echo "  SSH:    sshd 127.0.0.1:$(conf_get SSH_PORT 2222) · 公钥 $(grep -c . "$KEYS" 2>/dev/null || echo 0) 条"
+    echo "  SSH:    $(conf_get SSH_PORT 2222) · 公钥 $(grep -c . "$KEYS" 2>/dev/null || echo 0) 条"
     echo "  公网:   $(conf_get RPXY_PORT 8000) (rpxy-l4 分流) · 面板映射 $(conf_get ACC_PUBLIC_PORT '?')"
     echo "  ────────────────────────────────────────────────"
 }
@@ -1168,50 +1016,158 @@ fetch_script() { # fetch_script <url> <dest> — 下载+bash -n 校验+原子替
     ok "  已更新: $dest"
 }
 
-cmd_update() { # 从源 URL 刷新两个集成脚本 (镜像重构建可彻底更新)
+cmd_update() { # 从源 URL 刷新集成脚本
     local rc=0
     log "更新集成脚本 ..."
     fetch_script "$SSHX_URL" "$SSHX" || rc=1
     fetch_script "$TUNC_URL" "$ACC_BASE/tunc-install.sh" || rc=1
-    [ "$1" = force ] && { rpxy_install force || rc=1; }
+    if [ "$1" = force ]; then rpxy_install force || rc=1; fi
+    # 重装器跑过的话, 管理器补丁要重新打
+    [ -x /usr/local/sbin/patch-tunc-supervisor.sh ] && /usr/local/sbin/patch-tunc-supervisor.sh "$TUNC_MGR" >/dev/null 2>&1
     return $rc
 }
 
-# ------------------------------------------------------------------ 菜单 --
-pause_menu() { printf '\n  [回车返回菜单] '; read -r _; }
-follow_log() { ( trap '' INT; tail -f "$1" 2>/dev/null ); }
+# ------------------------------------------------------------------ 引导 --
+bootstrap() { # boot.sh (容器入口) 调用; 幂等, supervisord 启动前执行
+    init_dirs
+    default_conf
+    seed_env || true
+    ensure_hostkeys
+    apply_sshd_bind 2>/dev/null
+    sshd_apply_hardening
+    load_conf
+    # rpxy 开关 → supervisord 自启位 (此时 supervisord 还没起, 不用 reload)
+    if [ "$(conf_get RPXY_ENABLED 1)" = 1 ]; then
+        sup_autostart "rpxy-l4" true
+    else
+        sup_autostart "rpxy-l4" false
+    fi
+    ensure_tunc_installed || true
+    [ -f "$ROUTES" ] || { rpxy_ensure_ssh_route; rpxy_write_toml; }
+    [ -f "$RPXY_CONF" ] || rpxy_write_toml
+    return 0
+}
 
-menu_sshd() {
+# ================================================================== 菜单 ==
+menu_header() { # menu_header <标题>
+    clear 2>/dev/null
+    printf '  ═══════════════════════════════════════════════════\n'
+    printf '   %s\n' "$1"
+    printf '  ═══════════════════════════════════════════════════\n'
+}
+
+menu_foot() {
+    printf '  ───────────────────────────────────────────────────\n'
+    printf '   0) 返回\n'
+    printf '  选择: '
+}
+
+svc_pick() { # svc_pick → 输出选中的服务名 (空=取消)
+    local c list n i
+    supervisorctl status 2>/dev/null | awk '{print $1}' > /tmp/acc.svcs.$$
+    list=$(cat /tmp/acc.svcs.$$ 2>/dev/null); rm -f /tmp/acc.svcs.$$
+    [ -n "$list" ] || { err "  supervisord 不可达"; return 1; }
+    i=0
+    for n in $list; do
+        i=$((i+1))
+        printf '   %2d) %s %s\n' "$i" "$n" "[$(svc_state "$n")]"
+    done
+    printf '  选择序号: '; read -r c
+    i=0
+    for n in $list; do
+        i=$((i+1))
+        [ "$c" = "$i" ] && { printf '%s' "$n"; return 0; }
+    done
+    return 1
+}
+
+menu_services() {
+    local c name
+    while :; do
+        menu_header "服务管理 (supervisord)"
+        svc_overview
+        mi2 18 1 启动服务 2 停止服务
+        mi2 18 3 重启服务 4 启动全部
+        mi2 18 5 停止全部 6 服务日志
+        mi2 18 7 清空服务日志 8 应用配置变更
+        menu_foot
+        read -r c
+        case "$c" in
+            1) name=$(svc_pick) && svc_act start "$name" ;;
+            2) name=$(svc_pick) && svc_act stop "$name" ;;
+            3) name=$(svc_pick) && svc_act restart "$name" ;;
+            4) supervisorctl start all >/dev/null 2>&1; ok "» 已尝试启动全部" ;;
+            5) supervisorctl stop all >/dev/null 2>&1; ok "» 已停止全部" ;;
+            6) menu_logs ;;
+            7) name=$(svc_pick) || pause_menu
+               : > "$LOG_DIR/$name.log" 2>/dev/null; : > "$LOG_DIR/$name.err.log" 2>/dev/null
+               ok "» $name 日志已清空"; pause_menu ;;
+            8) sup_reload; pause_menu ;;
+            0) return ;;
+            *) ;;
+        esac
+    done
+}
+
+menu_logs() {
+    local c name
+    name=$(svc_pick) || { pause_menu; return; }
+    menu_header "服务日志: $name"
+        mi2 18 1 "最近 50 行" 2 "实时跟随(Ctrl+C退)"
+        mi2 18 3 全部输出 4 清空日志
+    menu_foot
+    read -r c
+    case "$c" in
+        1) echo "  ── stdout ──"; tail -n 50 "$LOG_DIR/$name.log" 2>/dev/null
+           echo "  ── stderr ──"; tail -n 50 "$LOG_DIR/$name.err.log" 2>/dev/null; pause_menu ;;
+        2) follow_file "$LOG_DIR/$name.log" ;;
+        3) cat "$LOG_DIR/$name.log" "$LOG_DIR/$name.err.log" 2>/dev/null; pause_menu ;;
+        4) : > "$LOG_DIR/$name.log" 2>/dev/null; : > "$LOG_DIR/$name.err.log" 2>/dev/null
+           ok "» 已清空"; pause_menu ;;
+        *) ;;
+    esac
+}
+
+menu_ssh() {
     local c
     while :; do
-        clear 2>/dev/null
+        menu_header "SSH 服务 (sshd)"
         load_conf
-        echo "  ═══ SSH 服务管理 ═══"
-        is_running sshd && echo "  状态: 运行中 (pid $(pid_of sshd)) · sshd 端口 $(conf_get SSH_PORT 2222) · 公网 $(conf_get RPXY_PORT 8000)" \
-                        || echo "  状态: 未运行"
-        echo "   1) 启动    2) 停止    3) 重启"
-        echo "   4) 实时日志(Ctrl+C返回)   5) 最近50行日志"
-        echo "   6) 修改 sshd 端口   7) 重新生成 host key"
-        echo "   8) 打开 sshx 完整菜单   9) 连接信息   0) 返回"
+        if svc_is_running sshd; then
+            printf '   状态: %s运行中%s (pid %s) · sshd 端口 %s · 公网 %s\n' \
+                "$GRN" "$NC" "$(svc_pid sshd)" "$(conf_get SSH_PORT 2222)" "$(conf_get RPXY_PORT 8000)"
+        else
+            printf '   状态: %s未运行%s\n' "$RED" "$NC"
+        fi
+        printf '  ──────────────────────────────────────────────\n'
+        mi2 18 1 启动 2 停止
+        mi2 18 3 重启 4 实时日志
+        mi2 18 5 "最近 50 行" 6 修改端口
+        mi2 18 7 "重置 host key" 8 "sshx 完整菜单"
+        printf '   %2s) %s\n' 9 连接信息
+        printf '  ──────────────────────────────────────────────\n'
+        printf '   0) 返回\n'
         printf '  选择: '; read -r c
         case "$c" in
-            1) start_prog sshd; is_running sshd || warn "  (守护进程会在下次扫描时重试)" ;;
-            2) stop_prog sshd ;;
-            3) restart_prog sshd ;;
-            4) follow_log "$LOG_DIR/sshd.log" ;;
-            5) tail -n 50 "$LOG_DIR/sshd.log" 2>/dev/null; pause_menu ;;
-            6) printf '  新 sshd 端口(当前 %s): ' "$(conf_get SSH_PORT 2222)"; read -r c
+            1) svc_act start sshd ;;
+            2) svc_act stop sshd ;;
+            3) svc_act restart sshd ;;
+            4) follow_file "$LOG_DIR/sshd.err.log" ;;
+            5) tail -n 50 "$LOG_DIR/sshd.err.log" 2>/dev/null; pause_menu ;;
+            6) printf '  新端口(当前 %s): ' "$(conf_get SSH_PORT 2222)"; read -r c
                case "$c" in ''|*[!0-9]*) err "  端口必须是数字" ;;
                *) conf_put SSH_PORT "$c"; rpxy_ensure_ssh_route; rpxy_write_toml
-                  apply_sshd_bind; restart_prog sshd >/dev/null 2>&1
-                  rpxy_running && { rpxy_stop silent; rpxy_start; }
-                  ok "  sshd → 127.0.0.1:$c (分流模式)" ;; esac ;;
-            7) stop_prog sshd silent
+                  apply_sshd_bind; supervisorctl restart sshd >/dev/null 2>&1
+                  svc_is_running "rpxy-l4" && supervisorctl restart "rpxy-l4" >/dev/null 2>&1
+                  ok "  sshd 端口 → $c" ;; esac ;;
+            7) supervisorctl stop sshd >/dev/null 2>&1
                rm -f /etc/ssh/ssh_host_*_key* 2>/dev/null
-               ensure_hostkeys && ok "  host key 已重新生成" && restart_prog sshd ;;
+               ensure_hostkeys && ok "  host key 已重新生成"
+               supervisorctl start sshd >/dev/null 2>&1 ;;
             8) [ -x "$SSHX" ] && bash "$SSHX" || err "  sshx 未安装 (acc update 可重装)" ;;
             9) cmd_connection; pause_menu ;;
             0) return ;;
+            *) ;;
         esac
     done
 }
@@ -1219,50 +1175,55 @@ menu_sshd() {
 menu_keys() {
     local c
     while :; do
-        clear 2>/dev/null
-        echo "  ═══ 公钥管理 ═══"
+        menu_header "公钥管理"
         cmd_key_list
-        echo "   1) 添加公钥   2) 删除公钥   3) 恢复默认公钥   0) 返回"
+        mi2 18 1 添加公钥 2 删除公钥
+        printf '   %2s) %s\n' 3 重置为默认公钥
+        printf '  ──────────────────────────────────────────────\n'
+        printf '   0) 返回\n'
         printf '  选择: '; read -r c
         case "$c" in
             1) cmd_key_add; pause_menu ;;
             2) printf '  要删除的序号: '; read -r c; cmd_key_del "$c"; pause_menu ;;
-            3) printf '  确认恢复为默认公钥(环境变量注入的那条)? [y/N]: '; read -r c
+            3) printf '  确认重置为环境变量注入的默认公钥? [y/N]: '; read -r c
                case "$c" in [Yy]*) cmd_key_reset ;; esac; pause_menu ;;
             0) return ;;
+            *) ;;
         esac
     done
 }
 
-menu_prog() {
-    local c name
+menu_tunc() {
+    local c
     while :; do
-        clear 2>/dev/null
-        echo "  ═══ 程序管理(带守护) ═══"
-        cmd_status
-        echo "   1) 添加程序   2) 启动   3) 停止   4) 重启   5) 删除"
-        echo "   6) 实时日志   7) 日志尾部   8) 自启开关   0) 返回"
+        menu_header "tunc · Cloudflare Tunnel"
+        if svc_is_running tunc; then
+            printf '   状态: %s运行中%s (pid %s)\n' "$GRN" "$NC" "$(svc_pid tunc)"
+        elif [ -s "$TUNC_TOKEN_FILE" ]; then
+            printf '   状态: %s已退出%s (Token 已配置)\n' "$YLW" "$NC"
+        else
+            printf '   状态: %s未配置 Token%s\n' "$YLW" "$NC"
+        fi
+        [ -x "$TUNC_BIN" ] && printf '   二进制: %s ✔\n' "$TUNC_BIN" || printf '   二进制: %s未安装%s\n' "$YLW" "$NC"
+        printf '  ──────────────────────────────────────────────\n'
+        mi2 18 1 启动 2 停止
+        mi2 18 3 重启 4 "设置/更换 Token"
+        mi2 18 5 实时日志 6 最近 50 行
+        mi2 18 7 "tunc 原生菜单" 8 "安装/修复"
+        printf '  ──────────────────────────────────────────────\n'
+        printf '   0) 返回\n'
         printf '  选择: '; read -r c
         case "$c" in
-            1) printf '  程序名(字母数字-_) : '; read -r name
-               printf '  启动命令(完整命令行): '; read -r c
-               [ -n "$name" ] && [ -n "$c" ] && cmd_add "$name" "$c"; pause_menu ;;
-            2) printf '  程序名: '; read -r name; start_prog "$name"; pause_menu ;;
-            3) printf '  程序名: '; read -r name; stop_prog "$name"; pause_menu ;;
-            4) printf '  程序名: '; read -r name; restart_prog "$name"; pause_menu ;;
-            5) printf '  要删除的程序: '; read -r name
-               case "$name" in '') ;; *) printf '  确认删除 %s? [y/N]: ' "$name"; read -r c
-                   case "$c" in [Yy]*) cmd_del "$name" ;; esac ;; esac
-               pause_menu ;;
-            6) printf '  程序名: '; read -r name
-               [ -f "$LOG_DIR/$name.log" ] && follow_log "$LOG_DIR/$name.log" || err "  无日志" ;;
-            7) printf '  程序名: '; read -r name
-               tail -n 50 "$LOG_DIR/$name.log" 2>/dev/null; pause_menu ;;
-            8) printf '  程序名: '; read -r name
-               prog_cmd "$name" >/dev/null || { err "  未知程序"; pause_menu; continue; }
-               grep "^$name|" "$PROGRAMS" | grep -q '|1|' && cmd_autostart disable "$name" || cmd_autostart enable "$name"
-               pause_menu ;;
+            1) svc_act start tunc ;;
+            2) svc_act stop tunc ;;
+            3) svc_act restart tunc ;;
+            4) cmd_token; pause_menu ;;
+            5) follow_file "$LOG_DIR/tunc.log" ;;
+            6) tail -n 50 "$LOG_DIR/tunc.log" 2>/dev/null; pause_menu ;;
+            7) [ -x "$TUNC_MGR" ] && bash "$TUNC_MGR" || err "  tunc 管理器未安装" ;;
+            8) ensure_tunc_installed; pause_menu ;;
             0) return ;;
+            *) ;;
         esac
     done
 }
@@ -1270,13 +1231,12 @@ menu_prog() {
 menu_rpxy_routes() {
     local c l cond t
     while :; do
-        clear 2>/dev/null
-        printf '  ═══ 路由管理 ═══\n'
+        menu_header "rpxy-l4 路由管理"
         if [ -z "$(rpxy_routes_lines)" ]; then
             printf '  (空 — 先按 1 添加, 或按 8 初始化 SSH 路由)\n'
         else
             printf '  %-12s %-10s %-26s %-13s %s\n' 名称 协议 目标 负载均衡 匹配条件
-            printf '  %s\n' "────────────────────────────────────────────────────────────────────────────"
+            printf '  %s\n' "────────────────────────────────────────────────────────────"
             while IFS= read -r l; do
                 [ -n "$l" ] || continue
                 cond=""
@@ -1290,11 +1250,13 @@ menu_rpxy_routes() {
                     "$(rpxy_route_field "$l" 4)" "${cond:--}"
             done < <(rpxy_routes_lines)
         fi
-        printf '  %s\n' "────────────────────────────────────────────────────────────────────────────"
-        printf '   1) 添加路由   2) 修改路由   3) 删除路由\n'
-        printf '   4) 改 SSH 转发端口(sshd)   5) 改 rpxy 监听端口\n'
-        printf '   6) 协议说明/示例   7) 查看生成配置\n'
-        printf '   8) 初始化 SSH 路由   0) 返回\n'
+        printf '  ──────────────────────────────────────────────\n'
+        mi2 18 1 添加路由 2 修改路由
+        mi2 18 3 删除路由 4 "改 SSH 转发端口"
+        mi2 18 5 "改 rpxy 监听端口" 6 协议说明
+        mi2 18 7 查看生成配置 8 "初始化 SSH 路由"
+        printf '  ──────────────────────────────────────────────\n'
+        printf '   0) 返回\n'
         printf '  选择: '; read -r c
         case "$c" in
             1) rpxy_route_add_interactive; pause_menu ;;
@@ -1305,8 +1267,8 @@ menu_rpxy_routes() {
                    '') ;;
                    *[!0-9]*) err "  端口必须是数字" ;;
                    *) conf_put SSH_PORT "$c"; rpxy_ensure_ssh_route; rpxy_write_toml
-                      apply_sshd_bind; restart_prog sshd >/dev/null 2>&1
-                      rpxy_running && { rpxy_stop silent; rpxy_start; }
+                      apply_sshd_bind; supervisorctl restart sshd >/dev/null 2>&1
+                      svc_is_running "rpxy-l4" && supervisorctl restart "rpxy-l4" >/dev/null 2>&1
                       ok "  sshd → 127.0.0.1:$c" ;;
                esac
                pause_menu ;;
@@ -1316,13 +1278,14 @@ menu_rpxy_routes() {
                    *[!0-9]*) err "  端口必须是数字" ;;
                    *) conf_put RPXY_PORT "$c"; apply_sshd_bind; rpxy_write_toml
                       ok "  监听端口 → $c"
-                      rpxy_running && { rpxy_stop silent; rpxy_start; } ;;
+                      svc_is_running "rpxy-l4" && supervisorctl restart "rpxy-l4" >/dev/null 2>&1 ;;
                esac
                pause_menu ;;
             6) rpxy_proto_help; pause_menu ;;
             7) [ -f "$RPXY_CONF" ] && sed 's/^/  /' "$RPXY_CONF" || printf '  (尚未生成)\n'; pause_menu ;;
             8) rpxy_ensure_ssh_route; rpxy_write_toml; ok "  SSH 路由已设为 → $(rpxy_sshd_target)"; pause_menu ;;
             0) return ;;
+            *) ;;
         esac
     done
 }
@@ -1330,20 +1293,18 @@ menu_rpxy_routes() {
 menu_rpxy() {
     local c
     while :; do
-        clear 2>/dev/null
-        printf '  ═══ rpxy-l4 分流管理 ═══\n'
-        printf '  状态: '
+        menu_header "rpxy-l4 分流管理"
+        printf '   状态: '
         rpxy_status_line; printf '\n'
-        printf '  版本: %s · 二进制 %s\n' "$(rpxy_local_version)" "$([ -x "$RPXY_BIN" ] && echo 已安装 || echo 缺失)"
-        printf '  %s\n' "────────────────────────────────────────────────────"
-        printf '   1) 启用/关闭分流\n'
-        printf '   2) 启动   3) 停止   4) 重启\n'
-        printf '   5) 路由管理 (按协议/SNI/ALPN 分流)\n'
-        printf '   6) 查看生效配置 (rpxy.toml)\n'
-        printf '   7) 重新生成配置并热加载\n'
-        printf '   8) 实时日志(Ctrl+C返回)   9) 最近50行日志\n'
-        printf '  10) 重装/更新二进制(R2 优先, GitHub 回退)\n'
-        printf '  11) 分流状态总览   12) 连接与测试信息\n'
+        printf '   版本: %s · 二进制 %s\n' "$(rpxy_local_version)" "$([ -x "$RPXY_BIN" ] && echo 已安装 || echo 缺失)"
+        printf '  ──────────────────────────────────────────────\n'
+        mi2 18 1 启用/关闭分流 2 启动
+        mi2 18 3 停止 4 重启
+        mi2 18 5 路由管理 6 查看生效配置
+        mi2 18 7 重新生成配置 8 实时日志
+        mi2 18 9 "最近 50 行" 10 "重装/更新二进制"
+        mi2 18 11 分流总览 12 连接与测试
+        printf '  ──────────────────────────────────────────────\n'
         printf '   0) 返回\n'
         printf '  选择: '; read -r c
         case "$c" in
@@ -1354,9 +1315,9 @@ menu_rpxy() {
                    rpxy_enable
                fi
                pause_menu ;;
-            2) rpxy_start; pause_menu ;;
-            3) rpxy_stop; pause_menu ;;
-            4) rpxy_stop silent; rpxy_start; pause_menu ;;
+            2) supervisorctl start "rpxy-l4" >/dev/null 2>&1; svc_is_running "rpxy-l4" && ok "» 已启动" || err "» 启动失败 (acc log rpxy-l4)"; pause_menu ;;
+            3) svc_act stop rpxy-l4; pause_menu ;;
+            4) supervisorctl restart "rpxy-l4" >/dev/null 2>&1; svc_is_running "rpxy-l4" && ok "» 已重启"; pause_menu ;;
             5) menu_rpxy_routes ;;
             6) [ -f "$RPXY_CONF" ] || rpxy_write_toml
                [ -f "$RPXY_CONF" ] && sed 's/^/  /' "$RPXY_CONF" || printf '  (无)\n'; pause_menu ;;
@@ -1365,71 +1326,144 @@ menu_rpxy() {
                    warn "  注意: 热加载会重建监听, 现有连接会短暂中断"
                fi
                pause_menu ;;
-            8) follow_log "$LOG_DIR/rpxy-l4.log" ;;
+            8) follow_file "$LOG_DIR/rpxy-l4.log" ;;
             9) tail -n 50 "$LOG_DIR/rpxy-l4.log" 2>/dev/null; pause_menu ;;
-            10) if rpxy_install force; then rpxy_running && { rpxy_stop silent; rpxy_start; }; fi; pause_menu ;;
+            10) if rpxy_install force; then svc_is_running "rpxy-l4" && supervisorctl restart "rpxy-l4" >/dev/null 2>&1; fi; pause_menu ;;
             11) rpxy_overview; pause_menu ;;
             12) rpxy_connect_info; pause_menu ;;
             0) return ;;
+            *) ;;
         esac
     done
 }
 
-menu_tunc() {
+menu_prog() {
+    local c name cmd dir auto
+    while :; do
+        menu_header "程序管理 (用户注册, 带守护)"
+        if [ -f "$SUP_USER_CONF" ] && grep -q "^\[program:" "$SUP_USER_CONF" 2>/dev/null; then
+            grep "^\[program:" "$SUP_USER_CONF" | sed 's/\[program://;s/\]//' | while IFS= read -r n; do
+                printf '   %-14s [%s]\n' "$n" "$(svc_state "$n")"
+            done
+        else
+            printf '   (还没有注册程序 — 按 1 添加)\n'
+        fi
+        printf '  ──────────────────────────────────────────────\n'
+        mi2 18 1 "新增程序(完整参数)" 2 快速添加
+        mi2 18 3 启动 4 停止
+        mi2 18 5 重启 6 删除
+        mi2 18 7 修改参数 8 自启开关
+        mi2 18 9 查看日志 10 实时日志
+        printf '  ──────────────────────────────────────────────\n'
+        printf '   0) 返回\n'
+        printf '  选择: '; read -r c
+        case "$c" in
+            1) printf '  程序名(字母数字-_): '; read -r name
+               printf '  启动命令: '; read -r cmd
+               printf '  工作目录(回车跳过): '; read -r dir
+               printf '  开机自启 true/false (回车 true): '; read -r auto
+               [ -n "$auto" ] || auto=true
+               prog_add "$name" "$cmd" "$dir" "$auto"; pause_menu ;;
+            2) printf '  程序名: '; read -r name
+               printf '  启动命令: '; read -r cmd
+               prog_add "$name" "$cmd" "" true; pause_menu ;;
+            3) name=$(svc_pick) && svc_act start "$name"; pause_menu ;;
+            4) name=$(svc_pick) && svc_act stop "$name"; pause_menu ;;
+            5) name=$(svc_pick) && svc_act restart "$name"; pause_menu ;;
+            6) printf '  要删除的程序: '; read -r name
+               case "$name" in '') ;; *) printf '  确认删除 %s? [y/N]: ' "$name"; read -r c
+                   case "$c" in [Yy]*) prog_del "$name" ;; esac ;; esac
+               pause_menu ;;
+            7) menu_prog_edit ;;
+            8) printf '  程序名: '; read -r name
+               sup_inifile "$name" >/dev/null || { err "  未知程序"; pause_menu; continue; }
+               grep -A5 "^\[program:$name\]" "$(sup_inifile "$name")" | grep -q "^autostart=true" \
+                   && prog_autostart disable "$name" || prog_autostart enable "$name"
+               pause_menu ;;
+            9) printf '  程序名: '; read -r name
+               tail -n 50 "$LOG_DIR/$name.log" "$LOG_DIR/$name.err.log" 2>/dev/null; pause_menu ;;
+            10) printf '  程序名: '; read -r name
+               [ -f "$LOG_DIR/$name.log" ] && follow_file "$LOG_DIR/$name.log" || err "  无日志" ;;
+            0) return ;;
+            *) ;;
+        esac
+    done
+}
+
+menu_prog_edit() { # 逐项修改 program 参数 (参考 sue 的 edit)
+    local name f block
+    printf '  要修改的程序: '; read -r name
+    f=$(sup_inifile "$name") || { err "  未知程序: $name"; pause_menu; return; }
+    block=$(awk -v n="$name" '$0 == "[program:" n "]" {p=1} p{print} p && NF==0 && ++bl>=1 {exit}' "$f")
+    [ -n "$block" ] || { err "  未找到定义"; pause_menu; return; }
+    printf '  ── 当前定义 ──\n%s\n' "$block"
+    printf '  提示: 直接改 ini 更直观; 这里逐项回车跳过\n'
+    local new key val first=1 out="" line k v
+    out=""
+    while IFS= read -r line; do
+        case "$line" in
+            \[program:*\])
+                out="${out}${line}
+"; continue ;;
+            *=*)
+                k=${line%%=*}; v=${line#*=}
+                printf '  %s [%s]: ' "$k" "$v"
+                read -r val
+                [ -n "$val" ] && v="$val"
+                out="${out}${k}=${v}
+" ;;
+            *) out="${out}${line}
+" ;;
+        esac
+    done <<EOF
+$block
+EOF
+    printf '%s' "$out" > "$f.tmp"
+    # 用 awk 只替换该 section (避免误伤其它 program)
+    awk -v n="$name" -v newf="$f.tmp" '
+        $0 == "[program:" n "]" { p=1; while ((getline l < newf) > 0) print l; close(newf); next }
+        p && /^\[program:/ { p=0 }
+        p { next }
+        { print }
+    ' "$f" > "$f.new" && mv "$f.new" "$f" && rm -f "$f.tmp"
+    sup_reload >/dev/null 2>&1 && ok "  已更新并应用 (变更的组已重启)"
+    pause_menu
+}
+
+menu_super() {
     local c
     while :; do
-        clear 2>/dev/null
-        echo "  ═══ tunc · Cloudflare Tunnel ═══"
-        if is_running "$PROG_TUN"; then
-            echo "  状态: 运行中 (pid $(pid_of "$PROG_TUN"))"
-        elif [ -s "$TUNC_TOKEN_FILE" ]; then
-            echo "  状态: 未运行 (Token 已配置)"
-        else
-            echo "  状态: 未配置 Token"
-        fi
-        [ -x "$TUNC_BIN" ] && echo "  二进制: $TUNC_BIN ✔" || echo "  二进制: 未安装"
-        echo "   1) 启动   2) 停止   3) 重启"
-        echo "   4) 设置/更换 Token"
-        echo "   5) 实时日志(Ctrl+C返回)   6) 最近50行日志"
-        echo "   7) 打开 tunc 完整菜单   8) 安装/修复 tunc   0) 返回"
+        menu_header "supervisord 管理"
+        supervisorctl status 2>/dev/null | head -1 >/dev/null \
+            && printf '   supervisord: %sRUNNING%s\n' "$GRN" "$NC" \
+            || printf '   supervisord: %s不可达%s\n' "$RED" "$NC"
+        printf '   主日志: /var/log/supervisor/supervisord.log\n'
+        printf '  ──────────────────────────────────────────────\n'
+        mi2 18 1 状态一览 2 "主日志(最近50行)"
+        mi2 18 3 实时主日志 4 重载配置
+        mi2 18 5 "重启 supervisord" 6 "关闭容器(shutdown)"
+        printf '  ──────────────────────────────────────────────\n'
+        printf '   0) 返回\n'
         printf '  选择: '; read -r c
         case "$c" in
-            1) start_prog "$PROG_TUN" ;;
-            2) stop_prog "$PROG_TUN" ;;
-            3) restart_prog "$PROG_TUN" ;;
-            4) cmd_token; pause_menu ;;
-            5) follow_log "$LOG_DIR/$PROG_TUN.log" ;;
-            6) tail -n 50 "$LOG_DIR/$PROG_TUN.log" 2>/dev/null; pause_menu ;;
-            7) [ -x "$TUNC_MGR" ] && bash "$TUNC_MGR" || err "  tunc 管理器未安装"; break ;;
-            8) ensure_tunc_installed; pause_menu ;;
-            0) return ;;
-        esac
-    done
-}
-
-menu_daemon() {
-    local c dp
-    while :; do
-        clear 2>/dev/null
-        echo "  ═══ 守护进程 ═══"
-        dp=$(cat "$RUN_DIR/daemon.pid" 2>/dev/null)
-        if [ -n "$dp" ] && [ -d "/proc/$dp" ]; then
-            echo "  状态: 运行中 (pid $dp) · 扫描间隔 ${SCAN_INTERVAL}s"
-        else
-            echo "  状态: 停止"
-        fi
-        echo "   1) 后台启动守护   2) 停止守护   3) 守护日志   4) 立即扫描一次   0) 返回"
-        printf '  选择: '; read -r c
-        case "$c" in
-            1) ( nohup "$SELF" daemon >/dev/null 2>&1 & )
-               sleep 1; dp=$(cat "$RUN_DIR/daemon.pid" 2>/dev/null)
-               [ -n "$dp" ] && [ -d "/proc/$dp" ] && ok "  守护已启动 (pid $dp)" || err "  启动失败"; pause_menu ;;
-            2) dp=$(cat "$RUN_DIR/daemon.pid" 2>/dev/null)
-               [ -n "$dp" ] && kill "$dp" 2>/dev/null && ok "  守护已停止 (pid $dp)" || warn "  守护未在运行"
+            1) supervisorctl status 2>/dev/null | sed 's/^/   /'; pause_menu ;;
+            2) tail -n 50 /var/log/supervisor/supervisord.log 2>/dev/null; pause_menu ;;
+            3) follow_file /var/log/supervisor/supervisord.log ;;
+            4) sup_reload; pause_menu ;;
+            5) warn "  重启 supervisord 会重启全部服务 (含你的 SSH 会话)!"
+               printf '  确认? [y/N]: '; read -r c
+               case "$c" in [Yy]*)
+                   # 从 supervisord 外部触发: 给 PID1 发 SIGHUP? supervisord 不支持 HUP 重载;
+                   # 用 shutdown + 平台自动拉起 (restart policy unless-stopped)
+                   supervisorctl shutdown >/dev/null 2>&1
+                   ok "  已请求关闭, 容器重启策略会自动拉起"
+               ;; esac
                pause_menu ;;
-            3) tail -n 50 "$LOG_DIR/daemon.log" 2>/dev/null; pause_menu ;;
-            4) supervise_once && ok "  已扫描一轮" ;;
+            6) warn "  shutdown 会停止整个容器!"
+               printf '  确认? [y/N]: '; read -r c
+               case "$c" in [Yy]*) supervisorctl shutdown >/dev/null 2>&1 ;; esac ;;
             0) return ;;
+            *) ;;
         esac
     done
 }
@@ -1439,91 +1473,83 @@ menu_main() {
     while :; do
         clear 2>/dev/null
         load_conf
-        echo "  ╔══════════════════════════════════════════════╗"
-        echo "  ║   acc · shulker DevSpace 管理台  v$ACC_VER      ║"
-        echo "  ╚══════════════════════════════════════════════╝"
-        local dp; dp=$(cat "$RUN_DIR/daemon.pid" 2>/dev/null)
-        [ -n "$dp" ] && [ -d "/proc/$dp" ] && dst=$GRN'● 守护中'$NC || dst=$RED'○ 守护停'$NC
-        printf '  守护: %b   分流: ' "$dst"
-        rpxy_status_line
-        printf '\n'
-        printf '   1) 状态总览          2) SSH 管理\n'
-        printf '   3) 公钥管理          4) tunc 隧道\n'
-        printf '   5) 分流 rpxy-l4      6) 程序管理\n'
-        printf '   7) 连接信息          8) 系统信息\n'
-        printf '   9) 守护进程         10) 更新集成脚本\n'
-        printf '   0) 退出\n'
-        echo "  ──────────────────────────────────────────────"
+        printf '  ╔%s╗\n' "$(printf '═%.0s' $(seq 50))"
+        printf '  ║ %s║\n' "$(pad "acc - shulker DevSpace 管理台" 49)"
+        printf '  ║ %s║\n' "$(pad "init: supervisord - v$ACC_VER" 49)"
+        printf '  ╚%s╝\n' "$(printf '═%.0s' $(seq 50))"
+        if sup_ok; then st="$GRN"'● supervisord 运行中'"$NC"; else st="$RED"'○ supervisord 不可达'"$NC"; fi
+        printf '   守护: %b\n' "$st"
+        printf '   分流: '
+        rpxy_status_line; printf '\n'
+        printf '  ──────────────────────────────────────────────────\n'
+        printf '   %s  %s\n' "$(pad "── 服务 ──" 26)" "── SSH 与隧道 ──"
+        mi2 20 1 服务总览 5 "SSH 管理"
+        mi2 20 2 启停/重启服务 6 公钥管理
+        mi2 20 3 服务日志 7 "tunc 隧道"
+        mi2 20 4 全部启动/停止 8 "rpxy-l4 分流"
+        printf '   %s  %s\n' "$(pad "── 程序与配置 ──" 26)" "── 系统 ──"
+        mi2 20 9 程序管理 11 连接信息
+        mi2 20 10 "应用配置(reload)" 12 系统信息
+        printf '   %-26s %s\n' "" "13) supervisord 管理"
+        printf '   %-26s %s\n' "" "14) 更新集成脚本"
+        printf '  ──────────────────────────────────────────────────\n'
+        printf '    0) 退出\n'
         printf '  选择: '; read -r c
         case "$c" in
-            1) cmd_status; pause_menu ;;
-            2) menu_sshd ;;
-            3) menu_keys ;;
-            4) menu_tunc ;;
-            5) menu_rpxy ;;
-            6) menu_prog ;;
-            7) cmd_connection; pause_menu ;;
-            8) cmd_info; pause_menu ;;
-            9) menu_daemon ;;
-            10) cmd_update; pause_menu ;;
+            1) svc_overview; pause_menu ;;
+            2) menu_services ;;
+            3) menu_logs ;;
+            4) printf '  ┌ 1) 全部启动   2) 全部停止 ┐ 选择: '; read -r c
+               case "$c" in
+                   1) supervisorctl start all >/dev/null 2>&1; ok "» 已尝试启动全部" ;;
+                   2) supervisorctl stop all >/dev/null 2>&1; ok "» 已停止全部" ;;
+               esac ;;
+            5) menu_ssh ;;
+            6) menu_keys ;;
+            7) menu_tunc ;;
+            8) menu_rpxy ;;
+            9) menu_prog ;;
+            10) sup_reload; pause_menu ;;
+            11) cmd_connection; pause_menu ;;
+            12) cmd_info; pause_menu ;;
+            13) menu_super ;;
+            14) cmd_update; pause_menu ;;
             0) exit 0 ;;
             *) ;;
         esac
     done
 }
 
-# ------------------------------------------------------------------ token --
-cmd_token() {
-    local tok="${1:-}"
-    if [ -z "$tok" ]; then
-        printf '  粘贴 Tunnel Token (支持整串 "cloudflared.exe service install eyJ..."): '
-        read -r tok
-    fi
-    [ -n "$tok" ] || { err "  Token 不能为空"; return 1; }
-    tok=$(TUNNEL_TOKEN="$tok" seed_token)
-    [ -n "$tok" ] || { err "  Token 解析结果为空"; return 1; }
-    mkdir -p /etc/tunc
-    printf '%s' "$tok" > "$TUNC_TOKEN_FILE"
-    chmod 600 "$TUNC_TOKEN_FILE"
-    ok "  Token 已写入 $TUNC_TOKEN_FILE ($(printf '%s' "$tok" | cut -c1-8)****)"
-    ensure_tunc_installed
-    if is_running "$PROG_TUN"; then restart_prog "$PROG_TUN"
-    else start_prog "$PROG_TUN"; fi
-}
-
-# ------------------------------------------------------------------ help --
 usage() {
     cat <<EOF
-acc — shulker DevSpace Debian 容器管理器 v$ACC_VER
+acc — shulker DevSpace Debian 管理台 v$ACC_VER (init: supervisord)
 
-  acc [menu]                      交互菜单 (SSH 登录后直接敲 acc)
-  acc status                      状态总览
-  acc start|stop|restart <服务>   服务: sshd / tunc / rpxy-l4 / 程序名
-  acc add|del <名称> [CMD...]     注册/删除受守护的程序
-  acc enable|disable <名称>       程序开机自启开关
-  acc log <名称> [行数]           看日志 (follow 同义实时跟随)
-  acc port <端口>                 改 sshd 端口(分流模式下为回环端口)
-  acc key-add <公钥>              添加公钥 (无参数则交互粘贴)
+  acc [menu]                    交互菜单 (SSH 登录后直接敲 acc)
+  acc status                    服务总览
+  acc start|stop|restart <服务|all>   sshd / tunc / rpxy-l4 / 已注册程序
+  acc add <名称> <CMD...>       注册程序 (完整参数请进菜单 9)
+  acc del|rm <名称>             删除注册程序
+  acc enable|disable <名称>     开机自启开关
+  acc log <名称> [行数]         看日志
+  acc follow <名称>             实时日志
+  acc clear-log <名称>          清空日志
+  acc reload                    应用 supervisord 配置变更 (reread+update)
+  acc port <端口>               改 sshd 端口 (分流模式下为回环端口)
+  acc key-add <公钥>            添加公钥 (无参数交互粘贴)
   acc key-list | key-del <序号> | key-reset
-  acc hostkey-reset               重新生成 SSH host key
-  acc token [TOKEN]               设置/更换 Cloudflare Tunnel Token
-  acc rpxy [status]               rpxy-l4 分流总览
-  acc rpxy on|off                 启用/关闭 L4 分流(sshd 退到回环/接管公网)
-  acc rpxy start|stop|restart     启/停/重启 rpxy-l4
+  acc hostkey-reset             重新生成 SSH host key
+  acc token [TOKEN]             设置/更换 Cloudflare Tunnel Token
+  acc rpxy [status]             rpxy-l4 分流总览
+  acc rpxy on|off               启用/关闭 L4 分流
+  acc rpxy start|stop|restart
   acc rpxy add <协议> <目标> [名称] [sni=] [alpn=] [idle=] [lb=]
-  acc rpxy del <名称> | routes    删路由 / 列路由
-  acc rpxy conf                   重新生成 rpxy.toml(热加载)
-  acc rpxy install                重装 rpxy-l4(R2 优先, GitHub 回退)
-  acc rpxy port <端口>            改 rpxy 监听端口(即平台公网端口)
-  acc rpxy ssh-port <端口>        改 sshd 回环端口
-  acc tunnel                      打开 tunc 隧道管理菜单
-  acc ssh                         打开 sshx SSH 配置菜单
-  acc connection                  SSH/SFTP 连接信息
-  acc info                        系统信息
-  acc update [force]              更新集成脚本(sshx / tunc 安装器)
-  acc daemon                      前台运行守护(镜像启动命令即此形态)
-  acc daemon-start|daemon-stop    后台启/停守护
-  acc help                        本帮助
+  acc rpxy del <名称> | routes | conf | install | port <p> | ssh-port <p>
+  acc tunnel                    打开 tunc 原生管理菜单
+  acc ssh                       打开 sshx SSH 配置菜单
+  acc connection / info         连接信息 / 系统信息
+  acc update [force]            更新集成脚本 (sshx / tunc 安装器)
+  acc bootstrap                 引导播种 (容器入口 boot.sh 自动调用)
+  acc help                      本帮助
 
 环境变量(首次开机播种, 之后以 acc 修改为准):
   TUNNEL_TOKEN      Cloudflare Tunnel Token (支持整串 service install 命令)
@@ -1542,44 +1568,39 @@ default_conf
 load_conf
 
 case "$1" in
-    "")        [ -t 0 ] && menu_main || cmd_status ;;
+    "")        [ -t 0 ] && menu_main || svc_overview ;;
     menu)      menu_main ;;
-    status|ps) cmd_status ;;
-    start)     start_prog "$2" ;;
-    stop)      stop_prog "$2" ;;
-    restart)   restart_prog "$2" ;;
-    add)       shift; n="$1"; shift; cmd_add "$n" "$@" ;;
-    del|rm)    cmd_del "$2" ;;
-    enable)    cmd_autostart enable "$2" ;;
-    disable)   cmd_autostart disable "$2" ;;
-    log)       tail -n "${3:-50}" "$LOG_DIR/$2.log" 2>/dev/null ;;
-    follow)    follow_log "$LOG_DIR/$2.log" ;;
-    daemon)    daemon_main ;;
-    daemon-start) ( nohup "$SELF" daemon >/dev/null 2>&1 & )
-                  sleep 1; p=$(cat "$RUN_DIR/daemon.pid" 2>/dev/null)
-                  [ -n "$p" ] && [ -d "/proc/$p" ] && ok "守护已启动 (pid $p)" || err "启动失败(查看 $LOG_DIR/daemon.log)" ;;
-    daemon-stop)  p=$(cat "$RUN_DIR/daemon.pid" 2>/dev/null)
-                  [ -n "$p" ] && kill "$p" 2>/dev/null && ok "守护已停止" || warn "守护未在运行" ;;
-    bootstrap) bootstrap && ok "» 引导完成" ;;
+    status|ps) svc_overview ;;
+    start)     svc_act start "$2" ;;
+    stop)      svc_act stop "$2" ;;
+    restart)   svc_act restart "$2" ;;
+    add)       shift; n="$1"; shift; prog_add "$n" "$*" "" true ;;
+    del|rm)    prog_del "$2" ;;
+    enable)    prog_autostart enable "$2" ;;
+    disable)   prog_autostart disable "$2" ;;
+    log)       tail -n "${3:-50}" "$LOG_DIR/$2.log" "$LOG_DIR/$2.err.log" 2>/dev/null ;;
+    follow)    follow_file "$LOG_DIR/$2.log" ;;
+    clear-log) : > "$LOG_DIR/$2.log" 2>/dev/null; : > "$LOG_DIR/$2.err.log" 2>/dev/null; ok "» $2 日志已清空" ;;
+    reload)    sup_reload ;;
     port)      port_val "$2" || { err "用法: acc port <端口>"; exit 1; }
                conf_put SSH_PORT "$2"; rpxy_ensure_ssh_route; rpxy_write_toml
                apply_sshd_bind; ok "sshd 端口 → $2"
-               is_running sshd && restart_prog sshd
-               rpxy_running && { rpxy_stop silent; rpxy_start; } ;;
-    sshd-on)   conf_put RPXY_ENABLED 1; apply_sshd_bind; ok "分流已启用(守护下轮扫描生效)" ;;
-    sshd-off)  conf_put RPXY_ENABLED 0; rpxy_stop silent; apply_sshd_bind
-               is_running sshd && restart_prog sshd; ok "分流已关闭, sshd 接管公网端口" ;;
+               supervisorctl restart sshd >/dev/null 2>&1
+               svc_is_running "rpxy-l4" && supervisorctl restart "rpxy-l4" >/dev/null 2>&1 ;;
+    ssh-port)  shift; rpxy_cli ssh-port "$@" ;;
     key-add)   shift; cmd_key_add "$@" ;;
     key-list)  cmd_key_list ;;
     key-del)   cmd_key_del "$2" ;;
     key-reset) cmd_key_reset ;;
-    hostkey-reset) stop_prog sshd silent
+    hostkey-reset) supervisorctl stop sshd >/dev/null 2>&1
                rm -f /etc/ssh/ssh_host_*_key* 2>/dev/null
-               ensure_hostkeys && ok "host key 已重新生成" && restart_prog sshd ;;
+               ensure_hostkeys && ok "host key 已重新生成"
+               supervisorctl start sshd >/dev/null 2>&1 ;;
     token)     shift; cmd_token "$@" ;;
     connection) cmd_connection ;;
     info)      cmd_info ;;
     update)    shift; cmd_update "$@" ;;
+    bootstrap) bootstrap && ok "» 引导完成" ;;
     rpxy)      shift; rpxy_cli "$@" ;;
     tunnel)    [ -x "$TUNC_MGR" ] && bash "$TUNC_MGR" || menu_tunc ;;
     ssh)       [ -x "$SSHX" ] && bash "$SSHX" || err "sshx 未安装 (acc update 可重装)" ;;

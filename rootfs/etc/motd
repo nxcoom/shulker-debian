@@ -1,8 +1,10 @@
   ┌─────────────────────────────────────────────────────┐
-  │  shulker DevSpace · Debian + acc 管理台              │
+  │  shulker DevSpace · Debian + supervisord             │
   │                                                     │
-  │  acc            管理菜单 (状态/SSH/隧道/分流/程序)   │
+  │  acc            管理菜单 (服务/SSH/隧道/分流/程序)   │
+  │  acc status     服务总览                             │
   │  acc help       命令帮助                             │
   │  sshx           SSH 配置菜单                         │
   │  tunc           Cloudflare 隧道管理                  │
+  │  supervisorctl  init 原生命令                        │
   └─────────────────────────────────────────────────────┘

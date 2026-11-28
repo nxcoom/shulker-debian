@@ -1,0 +1,22 @@
+#!/bin/sh
+# ============================================================================
+#  /etc/init.d/sshd — supervisord 兼容垫片
+#  sshx (SSH 一键配置脚本) 探测 init 时发现本脚本存在 → 判定为 SysV 系统,
+#  之后它的一切 start/stop/restart/status 都经由 supervisorctl 管理容器 sshd,
+#  不会再自己后台拉起一个游离的 sshd。
+# ============================================================================
+case "$1" in
+    start)                    supervisorctl start sshd ;;
+    stop)                     supervisorctl stop sshd ;;
+    restart|reload|force-reload)
+                              supervisorctl stop sshd >/dev/null 2>&1
+                              supervisorctl start sshd ;;
+    status)
+                              if supervisorctl status sshd 2>/dev/null | grep -q RUNNING; then
+                                  supervisorctl status sshd
+                                  exit 0
+                              fi
+                              supervisorctl status sshd
+                              exit 3 ;;
+    *) echo "Usage: $0 {start|stop|restart|status}"; exit 1 ;;
+esac

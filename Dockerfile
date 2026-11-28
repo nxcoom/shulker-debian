@@ -1,12 +1,17 @@
 # ============================================================================
-#  shulker DevSpace · Debian 运行镜像
-#  组件: openssh-server (sshx 配置) · tunc (Cloudflare Tunnel) ·
-#        rpxy-l4 (L4 协议分流, 平台唯一公网端口) · acc (管理台/守护)
+#  shulker DevSpace · Debian 运行镜像 v2 (supervisord init)
+#
+#  init = supervisord (PID1): 守护 sshd / tunc / rpxy-l4 / 用户注册程序
+#  acc  = 管理菜单 + CLI (经 supervisorctl 操作一切)
+#
+#  集成脚本兼容:
+#    sshx  → /etc/init.d/sshd 垫片让 sshx 判定为 SysV 系统, 服务操作走 supervisorctl
+#    tunc  → 管理器被注入 supervisord 兼容层 (服务生命周期委托 supervisorctl)
 #
 #  平台侧用法 (DevSpace):
 #    image       : ghcr.io/nxcoom/shulker-debian:latest
-#    startup     : default (镜像 CMD 即 acc daemon)
-#    端口映射    : 容器 8000/tcp  (rpxy-l4 监听)
+#    startup     : default (CMD = boot.sh → bootstrap + supervisord)
+#    端口映射    : 容器 8000/tcp (rpxy-l4 监听)
 #    环境变量    : TUNNEL_TOKEN / SSH_PORT / SSH_PUBLIC_KEY /
 #                  RPXY_PORT / RPXY_ENABLED / ACC_PUBLIC_HOST / ACC_PUBLIC_PORT
 #
@@ -30,20 +35,21 @@ ENV SSH_PORT=2222 \
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-        bash openssh-server curl ca-certificates procps iproute2 tar gzip \
+        bash supervisor openssh-server curl ca-certificates procps iproute2 tar gzip \
  && rm -rf /var/lib/apt/lists/* \
- && mkdir -p /run/sshd /etc/acc /usr/local/bin
+ && mkdir -p /run/sshd /etc/acc /var/log/acc /var/log/supervisor /usr/local/sbin
 
-# ---- sshx (平台集成脚本 2: SSH 一键配置, 注册为 sshx 命令) -------------------
+# ---- sshx (平台集成脚本: SSH 一键配置, 注册为 sshx 命令) --------------------
 ADD $SSHPX_URL /usr/local/bin/sshx
 RUN chmod 755 /usr/local/bin/sshx && bash -n /usr/local/bin/sshx
 
-# ---- tunc (平台集成脚本 1: cloudflared tunnel; 构建期安装二进制+管理器) ------
+# ---- tunc (平台集成脚本: cloudflared tunnel; 构建期安装二进制+管理器) -------
 ADD $TUNC_URL /etc/acc/tunc-install.sh
 RUN chmod 755 /etc/acc/tunc-install.sh && bash -n /etc/acc/tunc-install.sh \
  && /etc/acc/tunc-install.sh --no-start \
  && test -x /usr/local/lib/tunc/tunc && test -x /usr/local/bin/tunc \
  && rm -f /var/log/tunc.log
+
 
 # ---- rpxy-l4 (L4 分流; R2 直出裸二进制优先, GitHub tar.gz 回退) --------------
 RUN set -e; \
@@ -69,17 +75,25 @@ RUN set -e; \
     install -m 755 "$tmp" /usr/local/bin/rpxy-l4; rm -f "$tmp"; \
     echo "$RPXY_VER" > /etc/acc/rpxy.version
 
-# ---- acc 管理台 --------------------------------------------------------------
+# ---- acc 管理台 + boot + supervisord 服务定义 + sshd 垫片 --------------------
 COPY rootfs/ /
-RUN chmod 755 /usr/local/bin/acc && bash -n /usr/local/bin/acc \
- && chmod 644 /etc/motd
+RUN chmod 755 /usr/local/bin/acc /usr/local/bin/boot.sh /usr/local/bin/tunc-run \
+              /usr/local/sbin/patch-tunc-supervisor.sh /etc/init.d/sshd \
+ && bash -n /usr/local/bin/acc && sh -n /usr/local/bin/boot.sh && sh -n /etc/init.d/sshd \
+ && chmod 644 /etc/motd /etc/supervisor/conf.d/acc.conf \
+ && command -v service >/dev/null
+
+# ---- tunc 管理器打 supervisord 兼容补丁 (COPY 之后才有补丁脚本) --------------
+RUN test -x /usr/local/lib/tunc/tunc && test -x /usr/local/bin/tunc \
+ && /usr/local/sbin/patch-tunc-supervisor.sh /usr/local/bin/tunc \
+ && sh -n /usr/local/bin/tunc
 
 # 不在构建期生成 SSH host key —— 避免镜像公开后所有实例共享同一私钥;
-# 首次开机由 acc/sshx 自动 ssh-keygen -A 生成。
+# 首次开机由 acc bootstrap 自动 ssh-keygen -A 生成。
 
 EXPOSE 8000 2222
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD pgrep -f "[a]cc daemon" >/dev/null || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
+  CMD supervisorctl status sshd 2>/dev/null | grep -q RUNNING || exit 1
 
 WORKDIR /root
-CMD ["/usr/local/bin/acc", "daemon"]
+CMD ["/usr/local/bin/boot.sh"]

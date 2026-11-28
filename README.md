@@ -2,15 +2,23 @@
 
 Debian (trixie) 镜像，专为 [shulker.in DevSpace](https://shulker.in) 免费容器设计：
 
-- **集成平台两个一键脚本**
-  - `tunc` — Cloudflare Tunnel（[安装脚本](https://tun.uvn.kdns.fr/tunc.sh)，官方 cloudflared）
-  - `sshx` — SSH 一键配置（[脚本](https://sb.vir.kdns.fr/sh/ssh.sh)，菜单 + CLI）
+- **init = supervisord (PID1)** — 守护 sshd / tunc / rpxy-l4 / 用户注册程序，
+  崩溃退避拉起、日志轮转、优雅停止；`supervisorctl` 原生可用
+- **acc 管理台** — 纯交互菜单 + CLI（一切操作经 supervisorctl / 配置文件），
+  功能参考 sue (Supervisor 管理助手)：进程启停/日志/清空、program 增删改参数、
+  reload、supervisord 管理
+- **集成平台两个一键脚本（已做 init 兼容）**
+  - `sshx` — SSH 一键配置：`/etc/init.d/sshd` 垫片使其判定为 SysV 系统，
+    服务操作经 supervisorctl（不会再拉起游离 sshd）
+  - `tunc` — Cloudflare Tunnel：管理器注入 supervisord 兼容层，
+    start/stop/restart/status/log 全部委托 supervisorctl
 - **rust-rpxy-l4 分流** — 平台只开放一个端口，rpxy-l4 在该端口做 L4 协议嗅探，
   SSH / TLS(SNI/ALPN) / HTTP / SOCKS5 / QUIC / WireGuard 同端口共存
-- **acc 管理台** — 参考 ACLClouds acc 设计的中文控制台 + 常驻守护（同名 `acc` 命令）
 
 ```
-平台端口映射(容器 8000 → 宿主 xxxx)
+容器内 (supervisord = PID1, 程序: sshd / tunc / rpxy-l4 / <用户程序>)
+        │
+平台端口映射(容器 8000 → 宿主 8057)
         │
    rpxy-l4 :8000 ──┬─ SSH 握手 ─────────→ 127.0.0.1:2222 (sshd)
    (协议嗅探分流)   ├─ TLS ClientHello ──→ 按 SNI/ALPN 路由
@@ -18,7 +26,7 @@ Debian (trixie) 镜像，专为 [shulker.in DevSpace](https://shulker.in) 免费
                    └─ 其余 ─────────────→ 丢弃(协议净化)
 
   tunc (cloudflared) ──→ Cloudflare 边缘 (入口在 CF 侧配置, 免开端口)
-  acc daemon ──→ 守护以上全部 + 用户注册程序, 崩溃退避拉起
+  acc = 管理菜单 (supervisorctl) · boot.sh = bootstrap + exec supervisord
 ```
 
 ## 部署（DevSpace API）
@@ -67,18 +75,21 @@ curl -X POST "$BASE?action=start&server_name=vbox" -H "X-API-Key: $KEY"
 SSH 登录后直接敲 `acc` 进菜单；命令行模式：
 
 ```
-acc status                     状态总览
-acc start|stop|restart <服务>  sshd / tunc / rpxy-l4 / 已注册程序
-acc add|del <名> <CMD...>      注册/删除受守护程序
-acc log <名> / follow <名>     日志
+acc status                     服务总览
+acc start|stop|restart <服务>  sshd / tunc / rpxy-l4 / 已注册程序 / all
+acc add <名> <CMD...>          注册程序 (菜单 9 可设完整参数)
+acc del|rm <名>                删除注册程序
+acc enable|disable <名>        开机自启开关
+acc log <名> / follow <名> / clear-log <名>
+acc reload                     应用 supervisord 配置变更 (reread+update)
 acc port <端口>                改 sshd 端口
 acc key-add|key-list|key-del|key-reset
+acc hostkey-reset              重新生成 host key
 acc token [TOKEN]              更换隧道 Token
 acc rpxy on|off|add|del|conf   分流管理 (acc rpxy 看总览)
 acc tunnel / acc ssh           打开 tunc / sshx 完整菜单
 acc connection / info          连接信息 / 系统信息
-acc update                     刷新 sshx / tunc 安装脚本
-acc daemon-start|daemon-stop   后台启/停守护
+acc update [force]             刷新 sshx / tunc 安装脚本 / rpxy
 ```
 
 ## 构建镜像
