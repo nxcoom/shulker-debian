@@ -60,11 +60,9 @@ KEYS="/root/.ssh/authorized_keys"
 
 RED=$'\033[31m'; GRN=$'\033[32m'; YLW=$'\033[33m'; BLU=$'\033[34m'; DIM=$'\033[2m'; NC=$'\033[0m'
 export LC_ALL=C.UTF-8   # 保证中文按字符(而非字节)处理 — pad 菜单对齐依赖它
-on_int() { # Ctrl+C: 子菜单返回上一级, 主菜单退出; tail -f 会被同信号终止
-    printf '\n'
-    return 2>/dev/null || exit 130
-}
-trap on_int INT
+# Ctrl+C: 子菜单返回上一级, 主菜单退出; tail -f 会被同一信号终止。
+# 注意必须用内联 trap 字符串 —— 具名处理函数里的 return 只会从处理函数自身返回。
+trap 'printf "\n"; return 2>/dev/null || exit 130' INT
 log()  { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
 ok()   { printf '%s%s%s\n' "$GRN" "$*" "$NC"; }
 warn() { printf '%s%s%s\n' "$YLW" "$*" "$NC"; }
