@@ -324,12 +324,16 @@ prog_del() { # prog_del <name>
     f=$(sup_inifile "$name") || { err "未知程序: $name"; return 1; }
     [ "$f" = "$SUP_USER_CONF" ] || { err "$name 是核心服务, 请用 acc stop $name 停止"; return 1; }
     awk -v n="$name" '
-        $0 == "[program:" n "]" { skip=1; blank=0; next }
+        $0 == "[program:" n "]" { skip=1; next }
         skip && /^\[program:/ { skip=0 }
-        skip && NF==0 { blank++; if (blank>1) next; next }
-        skip && NF>0 { blank=0 }
+        skip { next }
         { print }
-    ' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+    ' "$f" > "$f.tmp"
+    if grep -q "^\[program:" "$f.tmp"; then
+        mv "$f.tmp" "$f"
+    else
+        rm -f "$f.tmp" "$f"     # 最后一个程序被删 → 整个文件移除
+    fi
     sup_reload >/dev/null 2>&1
     rm -f "$LOG_DIR/$name.log" "$LOG_DIR/$name.err.log"
     ok "» 已删除 $name"
